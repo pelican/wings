@@ -1,6 +1,7 @@
 package environment
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"strconv"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/apex/log"
 	"github.com/moby/moby/api/types/network"
+	docker_client "github.com/moby/moby/client"
 
 	"github.com/pelican/wings/config"
 )
@@ -35,6 +37,45 @@ type Allocations struct {
 	// Mappings contains all the ports that should be assigned to a given server
 	// attached to the IP they correspond to.
 	Mappings map[string][]int `json:"mappings"`
+
+	// AdditionalNetworks provides additional networks for the docker container to be attached to,
+	// providing the network name and the IP configuration
+	AdditionalNetworks map[string]AdditionalNetwork `json:"additional_networks"`
+}
+
+type AdditionalNetwork struct {
+	IPv4Address string `json:"ipv4_address"`
+	IPv6Address string `json:"ipv6_address"`
+}
+
+func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.NetworkingConfig, client *docker_client.Client) error {
+	if cfg.EndpointsConfig == nil {
+		cfg.EndpointsConfig = make(map[string]*network.EndpointSettings)
+	}
+
+	for networkId, details := range a.AdditionalNetworks {
+		// first, look up the network and fetch the gateway.
+		result, err := client.NetworkInspect(ctx, networkId, docker_client.NetworkInspectOptions{})
+		if err != nil {
+			return fmt.Errorf("failed to look up network %s: %s", networkId, err)
+		}
+
+		var endpoint = &network.EndpointSettings{
+			IPAMConfig: &network.EndpointIPAMConfig{},
+		}
+
+		if result.Network.EnableIPv4 && details.IPv4Address != "" {
+			// netip.ParseAddr() todo
+		}
+
+		if result.Network.EnableIPv6 && details.IPv6Address != "" {
+			// netip.ParseAddr() todo
+		}
+
+		cfg.EndpointsConfig[networkId] = endpoint
+	}
+
+	return nil
 }
 
 // Converts the server allocation mappings into a format that can be understood by Docker. While
