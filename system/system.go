@@ -22,7 +22,6 @@ import (
 
 	"github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
-	"github.com/moby/moby/client/pkg/versions"
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/disk"
 	"github.com/shirou/gopsutil/v3/load"
@@ -360,9 +359,8 @@ func GetDockerNetworks(ctx context.Context) ([]DockerNetwork, error) {
 	}
 
 	out := make([]DockerNetwork, len(nets.Items))
-	ipv4Supported := apiVersionAtLeast(c, minEnableIPv4API)
 	for i := range nets.Items {
-		out[i] = dockerNetworkInfo(&nets.Items[i].Network, ipv4Supported)
+		out[i] = dockerNetworkInfo(&nets.Items[i].Network)
 	}
 
 	return out, nil
@@ -551,7 +549,7 @@ func CreateDockerNetwork(ctx context.Context, req DockerNetworkCreate) (DockerNe
 	if err != nil {
 		return DockerNetwork{}, err
 	}
-	return dockerNetworkInfo(&inspect.Network.Network, apiVersionAtLeast(c, minEnableIPv4API)), nil
+	return dockerNetworkInfo(&inspect.Network.Network), nil
 }
 
 // DockerNetworkIdentity returns the ID and name of the network with the given
@@ -586,24 +584,12 @@ func DeleteDockerNetwork(ctx context.Context, idOrName string) error {
 	return err
 }
 
-// minEnableIPv4API is the first API version that accepts and reports a disabled
-// IPv4 stack on a network. Below it, every network has IPv4.
-const minEnableIPv4API = "1.48"
-
-// apiVersionAtLeast reports whether the daemon negotiated an API version of at
-// least min. Until the first request has been made the client reports its own
-// maximum version rather than the daemon's, so only trust this after a request.
-func apiVersionAtLeast(c *client.Client, min string) bool {
-	return !versions.LessThan(c.ClientVersion(), min)
-}
-
-// dockerNetworkInfo maps a network to its API representation. Before API 1.48
-// the daemon cannot report a disabled IPv4 stack, so IPv4 is assumed there.
-func dockerNetworkInfo(nw *network.Network, ipv4Supported bool) DockerNetwork {
+// dockerNetworkInfo maps a network to its API representation.
+func dockerNetworkInfo(nw *network.Network) DockerNetwork {
 	target := DockerNetwork{
 		ID:          nw.ID,
 		Name:        nw.Name,
-		IPv4Enabled: nw.EnableIPv4 || !ipv4Supported,
+		IPv4Enabled: nw.EnableIPv4,
 		IPv6Enabled: nw.EnableIPv6,
 	}
 

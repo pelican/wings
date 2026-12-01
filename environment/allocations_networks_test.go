@@ -14,22 +14,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// networkStubClient returns a Docker client for API 1.50 backed by a stub API
-// that only implements GET /networks/{name}, serving the given networks and
-// recording the inspected names. Anything else is answered with 404.
+// networkStubClient returns a Docker client backed by a stub API that only
+// implements GET /networks/{name}, serving the given networks and recording
+// the inspected names. Anything else is answered with 404.
 func networkStubClient(t *testing.T, networks map[string]network.Inspect) (*client.Client, *[]string) {
-	t.Helper()
-	return networkStubClientAt(t, "1.50", networks)
-}
-
-// networkStubClientAt is networkStubClient for a specific API version, so the
-// version-dependent behaviour can be exercised.
-func networkStubClientAt(t *testing.T, apiVersion string, networks map[string]network.Inspect) (*client.Client, *[]string) {
 	t.Helper()
 
 	var inspected []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/v"+apiVersion)
+		path := strings.TrimPrefix(r.URL.Path, "/v1.52")
 		name, ok := strings.CutPrefix(path, "/networks/")
 		if r.Method != http.MethodGet || !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -51,7 +44,7 @@ func networkStubClientAt(t *testing.T, apiVersion string, networks map[string]ne
 
 	c, err := client.New(
 		client.WithHost("tcp://"+srv.Listener.Addr().String()),
-		client.WithAPIVersion(apiVersion),
+		client.WithAPIVersion("1.52"),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
@@ -272,7 +265,7 @@ func TestApplyNetworks(t *testing.T) {
 		require.Equal(t, netip.Addr{}, cfg.EndpointsConfig["foobar"].IPv6Gateway)
 	})
 
-	t.Run("skips an IPv4 address on a network that has IPv4 disabled", func(t *testing.T) {
+	t.Run("applies an IPv4 address to a network that reports IPv4 disabled", func(t *testing.T) {
 		c, _ := networkStubClient(t, map[string]network.Inspect{
 			"foobar": {Network: network.Network{
 				Name:       "foobar",
@@ -291,16 +284,17 @@ func TestApplyNetworks(t *testing.T) {
 		require.NoError(t, a.ApplyNetworks(context.Background(), cfg, c))
 
 		endpoint := cfg.EndpointsConfig["foobar"]
-		require.Equal(t, netip.Addr{}, endpoint.IPAddress)
-		require.Equal(t, netip.Addr{}, endpoint.IPAMConfig.IPv4Address)
+		require.Equal(t, netip.MustParseAddr("10.27.0.42"), endpoint.IPAddress)
+		require.Equal(t, netip.MustParseAddr("10.27.0.42"), endpoint.IPAMConfig.IPv4Address)
 		require.Equal(t, netip.MustParseAddr("fd00:27::42"), endpoint.IPAMConfig.IPv6Address)
 	})
 
-	t.Run("applies an IPv4 address before API 1.48 where the flag is absent", func(t *testing.T) {
-		// The daemon cannot report a disabled IPv4 stack, so a zero
-		// EnableIPv4 must not drop the requested address.
-		c, _ := networkStubClientAt(t, "1.47", map[string]network.Inspect{
-			"foobar": {Network: network.Network{
+	t.Run("folds a network the config already refers to by ID into one endpoint", func(t *testing.T) {
+		// A network mode given by ID puts the endpoint under that ID, so a
+		// second entry keyed by name would attach the container twice.
+		c, _ := networkStubClient(t, map[string]network.Inspect{
+			"abc": {Network: network.Network{
+				ID:   "abc",
 				Name: "foobar",
 				IPAM: network.IPAM{Config: []network.IPAMConfig{{
 					Subnet:  netip.MustParsePrefix("10.27.0.0/24"),
@@ -309,14 +303,20 @@ func TestApplyNetworks(t *testing.T) {
 			}},
 		})
 		a := &Allocations{AdditionalNetworks: map[string]AdditionalNetwork{
-			"foobar": {IPv4Address: "10.27.0.42"},
+			"abc": {IPv4Address: "10.27.0.42"},
 		}}
-		cfg := &network.NetworkingConfig{}
+		cfg := &network.NetworkingConfig{
+			EndpointsConfig: map[string]*network.EndpointSettings{"abc": {GwPriority: 1}},
+		}
 
 		require.NoError(t, a.ApplyNetworks(context.Background(), cfg, c))
 
-		require.Equal(t, netip.MustParseAddr("10.27.0.42"), cfg.EndpointsConfig["foobar"].IPAddress)
-		require.Equal(t, netip.MustParseAddr("10.27.0.42"), cfg.EndpointsConfig["foobar"].IPAMConfig.IPv4Address)
+		require.Len(t, cfg.EndpointsConfig, 1)
+		endpoint := cfg.EndpointsConfig["foobar"]
+		require.NotNil(t, endpoint)
+		require.Equal(t, "abc", endpoint.NetworkID)
+		require.Equal(t, 1, endpoint.GwPriority, "the primary endpoint keeps its priority")
+		require.Equal(t, netip.MustParseAddr("10.27.0.42"), endpoint.IPAddress)
 	})
 
 	t.Run("attaches to a network without a static address", func(t *testing.T) {

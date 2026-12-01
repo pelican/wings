@@ -433,10 +433,15 @@ func (e *Environment) Create() error {
 	// lists any, so the primary network from the network mode has to be here
 	// as well for additional networks to be added alongside it rather than
 	// replacing it.
-	addPrimaryNetwork(netConf, networkMode, environment.APIVersionAtLeast(e.client, minGatewayPriorityAPI))
-	err = networkAllocations.ApplyNetworks(ctx, netConf, e.client)
-	if err != nil {
-		return err
+	addPrimaryNetwork(netConf, networkMode)
+	// Host, none and container modes have no network of their own, so no
+	// endpoint can be attached to them.
+	if primaryEndpointKey(networkMode) != "" {
+		if err = networkAllocations.ApplyNetworks(ctx, netConf, e.client); err != nil {
+			return err
+		}
+	} else if len(networkAllocations.AdditionalNetworks) > 0 {
+		e.log().Warn("environment/docker: additional networks are ignored in host, none and container network modes")
 	}
 
 	if len(netConf.EndpointsConfig) == 0 { // If there was no need to configure any additional endpoints
@@ -762,9 +767,6 @@ func formatDockerProgress(current, total int64, units string) string {
 	)
 }
 
-// minGatewayPriorityAPI is the first API version that accepts GwPriority.
-const minGatewayPriorityAPI = "1.48"
-
 // primaryEndpointKey returns the key the container's primary network has to
 // use in NetworkingConfig.EndpointsConfig, which is the network name the
 // network mode resolves to. Host, none and container modes are not networks of
@@ -791,12 +793,11 @@ func primaryEndpointKey(mode container.NetworkMode) string {
 // empty one is filled in by ApplyNetworks if the allocation gives the primary
 // network a static address.
 //
-// With gatewayPriority the primary endpoint also gets the highest gateway
-// priority. Docker gives the default route to the endpoint with the highest
-// priority and falls back to sorting by network name, so without it an
-// additional network such as "aaa" would take the route from the forced
-// outgoing IP network.
-func addPrimaryNetwork(cfg *network.NetworkingConfig, mode container.NetworkMode, gatewayPriority bool) {
+// The primary endpoint also gets the highest gateway priority. Docker gives the
+// default route to the endpoint with the highest priority and falls back to
+// sorting by network name, so without it an additional network such as "aaa"
+// would take the route from the forced outgoing IP network.
+func addPrimaryNetwork(cfg *network.NetworkingConfig, mode container.NetworkMode) {
 	key := primaryEndpointKey(mode)
 	if key == "" {
 		return
@@ -810,9 +811,7 @@ func addPrimaryNetwork(cfg *network.NetworkingConfig, mode container.NetworkMode
 		endpoint = &network.EndpointSettings{}
 		cfg.EndpointsConfig[key] = endpoint
 	}
-	if gatewayPriority {
-		endpoint.GwPriority = 1
-	}
+	endpoint.GwPriority = 1
 }
 
 // MacvlanNetworkingConfig returns the endpoint configuration that pins a

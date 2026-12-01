@@ -33,22 +33,14 @@ func TestPrimaryEndpointKey(t *testing.T) {
 }
 
 func TestAddPrimaryNetwork(t *testing.T) {
-	t.Run("adds an endpoint for a user-defined network", func(t *testing.T) {
+	t.Run("adds an endpoint with the highest gateway priority", func(t *testing.T) {
 		cfg := &network.NetworkingConfig{}
 
-		addPrimaryNetwork(cfg, "pelican_nw", false)
+		addPrimaryNetwork(cfg, "pelican_nw")
 
 		require.Equal(t, map[string]*network.EndpointSettings{
-			"pelican_nw": {},
+			"pelican_nw": {GwPriority: 1},
 		}, cfg.EndpointsConfig)
-	})
-
-	t.Run("gives the primary network the highest gateway priority", func(t *testing.T) {
-		cfg := &network.NetworkingConfig{}
-
-		addPrimaryNetwork(cfg, "ip-10-0-0-5", true)
-
-		require.Equal(t, 1, cfg.EndpointsConfig["ip-10-0-0-5"].GwPriority)
 	})
 
 	t.Run("keeps an existing endpoint and only adds the priority", func(t *testing.T) {
@@ -63,7 +55,7 @@ func TestAddPrimaryNetwork(t *testing.T) {
 			EndpointsConfig: map[string]*network.EndpointSettings{"pelican_nw": want},
 		}
 
-		addPrimaryNetwork(cfg, "pelican_nw", true)
+		addPrimaryNetwork(cfg, "pelican_nw")
 
 		require.Same(t, want, cfg.EndpointsConfig["pelican_nw"])
 		require.Equal(t, 1, want.GwPriority)
@@ -80,7 +72,7 @@ func TestAddPrimaryNetwork(t *testing.T) {
 			},
 		}
 
-		addPrimaryNetwork(cfg, "ip-10-0-0-5", true)
+		addPrimaryNetwork(cfg, "ip-10-0-0-5")
 
 		require.Equal(t, map[string]*network.EndpointSettings{
 			"ip-10-0-0-5": {GwPriority: 1},
@@ -93,7 +85,7 @@ func TestAddPrimaryNetwork(t *testing.T) {
 			// A container sharing the host or another namespace cannot be
 			// attached to anything else.
 			cfg := &network.NetworkingConfig{}
-			addPrimaryNetwork(cfg, mode, true)
+			addPrimaryNetwork(cfg, mode)
 			require.Empty(t, cfg.EndpointsConfig)
 		})
 	}

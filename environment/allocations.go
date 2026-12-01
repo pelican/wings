@@ -65,13 +65,35 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 			return fmt.Errorf("failed to look up network %s: %s", networkId, err)
 		}
 
-		endpoint := cfg.EndpointsConfig[networkId]
+		// Docker keys endpoints by network name and an endpoint for the same
+		// network must exist only once, so an entry that already refers to it,
+		// for example under the ID given as the network mode, is reused. Without
+		// this the container is attached twice and fails to start.
+		key := result.Network.Name
+		if key == "" {
+			key = networkId
+		}
+		var endpoint *network.EndpointSettings
+		for existingKey, existing := range cfg.EndpointsConfig {
+			if existingKey != networkId && existingKey != key &&
+				(result.Network.ID == "" || existing == nil || existing.NetworkID != result.Network.ID) {
+				continue
+			}
+			if endpoint == nil {
+				endpoint = existing
+			}
+			if existingKey != key {
+				delete(cfg.EndpointsConfig, existingKey)
+			}
+		}
+
 		if endpoint == nil {
 			endpoint = &network.EndpointSettings{}
 		}
 		if endpoint.IPAMConfig == nil {
 			endpoint.IPAMConfig = &network.EndpointIPAMConfig{}
 		}
+		endpoint.NetworkID = result.Network.ID
 
 		v4Gateway, v6Gateway := networkGateways(result.Network.IPAM.Config)
 		if v4Gateway.IsValid() {
@@ -81,7 +103,7 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 			endpoint.IPv6Gateway = v6Gateway
 		}
 
-		if applyIPv4(result.Network.Network, client) && details.IPv4Address != "" {
+		if details.IPv4Address != "" {
 			addr, err := netip.ParseAddr(details.IPv4Address)
 			if err != nil {
 				return fmt.Errorf("failed to parse IPv4 address %s: %s", details.IPv4Address, err)
@@ -89,9 +111,6 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 
 			endpoint.IPAddress = addr
 			endpoint.IPAMConfig.IPv4Address = addr
-		} else if details.IPv4Address != "" {
-			log.WithField("network", networkId).WithField("ip", details.IPv4Address).
-				Debug("skipping IPv4 address on a network without IPv4")
 		}
 
 		if result.Network.EnableIPv6 && details.IPv6Address != "" {
@@ -104,21 +123,10 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 			endpoint.IPAMConfig.IPv6Address = addr
 		}
 
-		cfg.EndpointsConfig[networkId] = endpoint
+		cfg.EndpointsConfig[key] = endpoint
 	}
 
 	return nil
-}
-
-// minEnableIPv4API is the first API version that accepts and reports a disabled
-// IPv4 stack on a network. Below it, every network has IPv4.
-const minEnableIPv4API = "1.48"
-
-// applyIPv4 reports whether a static IPv4 address can be set on the network.
-// The EnableIPv4 field only exists from API 1.48, and inspect simply omits it
-// before that, so a false is only meaningful on a daemon that can set it.
-func applyIPv4(nw network.Network, client *docker_client.Client) bool {
-	return nw.EnableIPv4 || !APIVersionAtLeast(client, minEnableIPv4API)
 }
 
 // networkGateways returns the first IPv4 and IPv6 gateway the network is

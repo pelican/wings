@@ -166,7 +166,7 @@ func TestDockerNetworkInfo(t *testing.T) {
 	}
 
 	t.Run("reports the addresses of the network", func(t *testing.T) {
-		got := dockerNetworkInfo(nw, true)
+		got := dockerNetworkInfo(nw)
 
 		require.Equal(t, "abc", got.ID)
 		require.Equal(t, "foobar", got.Name)
@@ -175,16 +175,10 @@ func TestDockerNetworkInfo(t *testing.T) {
 		require.True(t, got.IPv6Enabled)
 	})
 
-	t.Run("reports the IPv4 state the daemon gave", func(t *testing.T) {
-		// A network without the flag on a daemon that can set it has IPv4 off.
-		require.False(t, dockerNetworkInfo(nw, true).IPv4Enabled)
+	t.Run("reports the IPv4 state", func(t *testing.T) {
+		require.False(t, dockerNetworkInfo(nw).IPv4Enabled)
 
 		nw.EnableIPv4 = true
-		require.True(t, dockerNetworkInfo(nw, true).IPv4Enabled)
-	})
-
-	t.Run("assumes IPv4 when the daemon cannot report it", func(t *testing.T) {
-		// Before API 1.48 the field is absent, and every network has IPv4.
-		require.True(t, dockerNetworkInfo(nw, false).IPv4Enabled)
+		require.True(t, dockerNetworkInfo(nw).IPv4Enabled)
 	})
 }
