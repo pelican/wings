@@ -784,7 +784,9 @@ func primaryEndpointKey(mode container.NetworkMode) string {
 // cfg. Docker only attaches a container to the networks listed in
 // EndpointsConfig once any are listed, so without this an additional network
 // would silently replace the primary one. An entry that is already there, for
-// example the macvlan endpoint with its static IP, is left alone.
+// example the macvlan endpoint with its static IP, is left alone, and an empty
+// one is filled in by ApplyNetworks if the allocation gives the primary network
+// a static address.
 func addPrimaryNetwork(cfg *network.NetworkingConfig, mode container.NetworkMode) {
 	key := primaryEndpointKey(mode)
 	if key == "" {

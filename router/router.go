@@ -131,6 +131,8 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
 	protected.GET("/api/diagnostics", getDiagnostics)
 	protected.GET("/api/system/docker/disk", getDockerDiskUsage)
 	protected.GET("/api/system/docker/networks", getDockerNetworks)
+	protected.POST("/api/system/docker/networks", postDockerNetwork)
+	protected.DELETE("/api/system/docker/networks/:network", deleteDockerNetwork)
 	protected.DELETE("/api/system/docker/image/prune", pruneDockerImages)
 	protected.GET("/api/system/ips", getSystemIps)
 	protected.GET("/api/system/utilization", getSystemUtilization)

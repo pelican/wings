@@ -48,6 +48,11 @@ type AdditionalNetwork struct {
 	IPv6Address string `json:"ipv6_address"`
 }
 
+// ApplyNetworks adds the server's additional networks to cfg, with the static
+// addresses and gateways they are given. An endpoint that is already configured
+// for a network, such as the environment's default network or the macvlan
+// endpoint, is configured in place, so a static address on the default network
+// is honoured instead of replacing it with an empty endpoint.
 func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.NetworkingConfig, client *docker_client.Client) error {
 	if cfg.EndpointsConfig == nil {
 		cfg.EndpointsConfig = make(map[string]*network.EndpointSettings)
@@ -60,21 +65,21 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 			return fmt.Errorf("failed to look up network %s: %s", networkId, err)
 		}
 
-		var endpoint = &network.EndpointSettings{
-			IPAMConfig: &network.EndpointIPAMConfig{},
+		endpoint := cfg.EndpointsConfig[networkId]
+		if endpoint == nil {
+			endpoint = &network.EndpointSettings{}
+		}
+		if endpoint.IPAMConfig == nil {
+			endpoint.IPAMConfig = &network.EndpointIPAMConfig{}
 		}
 
-		var v4Gateway, v6Gateway netip.Addr
-		for _, v := range result.Network.IPAM.Config {
-			if v.Gateway.IsValid() && v.Gateway.Is4() && !v4Gateway.IsValid() {
-				v4Gateway = v.Gateway
-			} else if v.Gateway.IsValid() && v.Gateway.Is6() && !v6Gateway.IsValid() {
-				v6Gateway = v.Gateway
-			}
+		v4Gateway, v6Gateway := networkGateways(result.Network.IPAM.Config)
+		if v4Gateway.IsValid() {
+			endpoint.Gateway = v4Gateway
 		}
-
-		endpoint.Gateway = v4Gateway
-		endpoint.IPv6Gateway = v6Gateway
+		if v6Gateway.IsValid() {
+			endpoint.IPv6Gateway = v6Gateway
+		}
 
 		if result.Network.EnableIPv4 && details.IPv4Address != "" {
 			addr, err := netip.ParseAddr(details.IPv4Address)
@@ -100,6 +105,23 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 	}
 
 	return nil
+}
+
+// networkGateways returns the first IPv4 and IPv6 gateway the network is
+// configured with. Docker fills the gateways in when the container connects,
+// but they are set here so an endpoint is complete before it is inspected.
+func networkGateways(ipam []network.IPAMConfig) (v4, v6 netip.Addr) {
+	for _, cfg := range ipam {
+		if !cfg.Gateway.IsValid() {
+			continue
+		}
+		if cfg.Gateway.Is4() && !v4.IsValid() {
+			v4 = cfg.Gateway
+		} else if cfg.Gateway.Is6() && !v6.IsValid() {
+			v6 = cfg.Gateway
+		}
+	}
+	return v4, v6
 }
 
 // Converts the server allocation mappings into a format that can be understood by Docker. While

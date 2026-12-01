@@ -176,7 +176,7 @@ func TestApplyNetworks(t *testing.T) {
 		require.Equal(t, netip.MustParseAddr("10.27.0.1"), cfg.EndpointsConfig["foobar"].Gateway)
 	})
 
-	t.Run("leaves an existing endpoint alone", func(t *testing.T) {
+	t.Run("leaves an endpoint of another network alone", func(t *testing.T) {
 		c, _ := networkStubClient(t, map[string]network.Inspect{
 			"foobar": v4Network("foobar", "10.27.0.0/24", "10.27.0.1"),
 		})
@@ -199,6 +199,54 @@ func TestApplyNetworks(t *testing.T) {
 		require.Same(t, existing, cfg.EndpointsConfig["pelican_nw"])
 		require.Contains(t, cfg.EndpointsConfig, "foobar")
 		require.Len(t, cfg.EndpointsConfig, 2)
+	})
+
+	t.Run("configures a static address on the default network", func(t *testing.T) {
+		// The default network is already in the config as an empty endpoint, so
+		// the address has to be set on it rather than on a second entry.
+		c, _ := networkStubClient(t, map[string]network.Inspect{
+			"pelican_nw": v4Network("pelican_nw", "10.27.0.0/24", "10.27.0.1"),
+		})
+		a := &Allocations{AdditionalNetworks: map[string]AdditionalNetwork{
+			"pelican_nw": {IPv4Address: "10.27.0.42"},
+		}}
+		cfg := &network.NetworkingConfig{
+			EndpointsConfig: map[string]*network.EndpointSettings{
+				"pelican_nw": {},
+			},
+		}
+
+		require.NoError(t, a.ApplyNetworks(context.Background(), cfg, c))
+
+		require.Len(t, cfg.EndpointsConfig, 1)
+		require.Equal(t, &network.EndpointSettings{
+			IPAMConfig: &network.EndpointIPAMConfig{IPv4Address: netip.MustParseAddr("10.27.0.42")},
+			IPAddress:  netip.MustParseAddr("10.27.0.42"),
+			Gateway:    netip.MustParseAddr("10.27.0.1"),
+		}, cfg.EndpointsConfig["pelican_nw"])
+	})
+
+	t.Run("keeps the address of an existing endpoint", func(t *testing.T) {
+		// Listing a network only to attach to it, for example to give the
+		// macvlan endpoint the gateway, must not drop its static address.
+		c, _ := networkStubClient(t, map[string]network.Inspect{
+			"pelican_nw": v4Network("pelican_nw", "10.27.0.0/24", "10.27.0.1"),
+		})
+		a := &Allocations{AdditionalNetworks: map[string]AdditionalNetwork{
+			"pelican_nw": {},
+		}}
+		ip := netip.MustParseAddr("10.27.0.7")
+		cfg := &network.NetworkingConfig{
+			EndpointsConfig: map[string]*network.EndpointSettings{
+				"pelican_nw": {IPAMConfig: &network.EndpointIPAMConfig{IPv4Address: ip}, IPAddress: ip},
+			},
+		}
+
+		require.NoError(t, a.ApplyNetworks(context.Background(), cfg, c))
+
+		require.Equal(t, ip, cfg.EndpointsConfig["pelican_nw"].IPAddress)
+		require.Equal(t, ip, cfg.EndpointsConfig["pelican_nw"].IPAMConfig.IPv4Address)
+		require.Equal(t, netip.MustParseAddr("10.27.0.1"), cfg.EndpointsConfig["pelican_nw"].Gateway)
 	})
 
 	t.Run("skips an address the network has disabled", func(t *testing.T) {
