@@ -3,9 +3,11 @@
 package system
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
 
+	"github.com/moby/moby/api/types/network"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,6 +49,18 @@ func TestDockerNetworkCreateValidate(t *testing.T) {
 
 		require.NoError(t, req.Validate())
 		require.Equal(t, "foobar", req.Name)
+		require.Equal(t, "10.27.0.0/24", req.IPv4Range)
+		require.Equal(t, "10.27.0.1", req.IPv4Gateway)
+	})
+
+	t.Run("treats a whitespace-only address as unset", func(t *testing.T) {
+		// Creation reads the stored fields, so they have to be trimmed rather
+		// than only checked on trimmed copies.
+		req := &DockerNetworkCreate{Name: "foobar", IPv4Range: " ", IPv4Gateway: " "}
+
+		require.NoError(t, req.Validate())
+		require.Empty(t, req.IPv4Range)
+		require.Empty(t, req.IPv4Gateway)
 	})
 
 	tests := []struct {
@@ -138,4 +152,39 @@ func TestDockerNetworkCreateEnabled(t *testing.T) {
 
 	require.False(t, (&DockerNetworkCreate{}).IPv6Enabled())
 	require.True(t, (&DockerNetworkCreate{EnableIPv6: boolp(true)}).IPv6Enabled())
+}
+
+func TestDockerNetworkInfo(t *testing.T) {
+	nw := &network.Network{
+		ID:         "abc",
+		Name:       "foobar",
+		EnableIPv6: true,
+		IPAM: network.IPAM{Config: []network.IPAMConfig{{
+			Subnet:  netip.MustParsePrefix("fd00:27::/64"),
+			Gateway: netip.MustParseAddr("fd00:27::1"),
+		}}},
+	}
+
+	t.Run("reports the addresses of the network", func(t *testing.T) {
+		got := dockerNetworkInfo(nw, true)
+
+		require.Equal(t, "abc", got.ID)
+		require.Equal(t, "foobar", got.Name)
+		require.Equal(t, "fd00:27::/64", got.IPv6Range)
+		require.Equal(t, "fd00:27::1", got.IPv6Gateway)
+		require.True(t, got.IPv6Enabled)
+	})
+
+	t.Run("reports the IPv4 state the daemon gave", func(t *testing.T) {
+		// A network without the flag on a daemon that can set it has IPv4 off.
+		require.False(t, dockerNetworkInfo(nw, true).IPv4Enabled)
+
+		nw.EnableIPv4 = true
+		require.True(t, dockerNetworkInfo(nw, true).IPv4Enabled)
+	})
+
+	t.Run("assumes IPv4 when the daemon cannot report it", func(t *testing.T) {
+		// Before API 1.48 the field is absent, and every network has IPv4.
+		require.True(t, dockerNetworkInfo(nw, false).IPv4Enabled)
+	})
 }

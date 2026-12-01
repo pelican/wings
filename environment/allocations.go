@@ -81,7 +81,7 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 			endpoint.IPv6Gateway = v6Gateway
 		}
 
-		if result.Network.EnableIPv4 && details.IPv4Address != "" {
+		if applyIPv4(result.Network.Network, client) && details.IPv4Address != "" {
 			addr, err := netip.ParseAddr(details.IPv4Address)
 			if err != nil {
 				return fmt.Errorf("failed to parse IPv4 address %s: %s", details.IPv4Address, err)
@@ -89,6 +89,9 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 
 			endpoint.IPAddress = addr
 			endpoint.IPAMConfig.IPv4Address = addr
+		} else if details.IPv4Address != "" {
+			log.WithField("network", networkId).WithField("ip", details.IPv4Address).
+				Debug("skipping IPv4 address on a network without IPv4")
 		}
 
 		if result.Network.EnableIPv6 && details.IPv6Address != "" {
@@ -105,6 +108,17 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 	}
 
 	return nil
+}
+
+// minEnableIPv4API is the first API version that accepts and reports a disabled
+// IPv4 stack on a network. Below it, every network has IPv4.
+const minEnableIPv4API = "1.48"
+
+// applyIPv4 reports whether a static IPv4 address can be set on the network.
+// The EnableIPv4 field only exists from API 1.48, and inspect simply omits it
+// before that, so a false is only meaningful on a daemon that can set it.
+func applyIPv4(nw network.Network, client *docker_client.Client) bool {
+	return nw.EnableIPv4 || !APIVersionAtLeast(client, minEnableIPv4API)
 }
 
 // networkGateways returns the first IPv4 and IPv6 gateway the network is

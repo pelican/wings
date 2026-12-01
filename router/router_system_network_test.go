@@ -172,7 +172,7 @@ func TestPostDockerNetworkErrors(t *testing.T) {
 
 func TestDeleteDockerNetwork(t *testing.T) {
 	// inspected serves a network inspect response for name, then answers the
-	// delete with deleteStatus. It returns the requests it received.
+	// delete of its ID with deleteStatus. It returns the requests it received.
 	newDeleteStub := func(t *testing.T, name string, deleteStatus int) *dockerStub {
 		t.Helper()
 		return newDockerStub(t, func(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +180,7 @@ func TestDeleteDockerNetwork(t *testing.T) {
 				writeJSON(w, http.StatusOK, map[string]any{"Id": name + "-id", "Name": name})
 				return
 			}
-			if r.Method == http.MethodDelete && strings.HasSuffix(requestPath(r), "/networks/"+name) {
+			if r.Method == http.MethodDelete && strings.HasSuffix(requestPath(r), "/networks/"+name+"-id") {
 				w.WriteHeader(deleteStatus)
 				return
 			}
@@ -188,7 +188,9 @@ func TestDeleteDockerNetwork(t *testing.T) {
 		})
 	}
 
-	t.Run("removes the network", func(t *testing.T) {
+	t.Run("removes the network by its ID", func(t *testing.T) {
+		// The name can be reused by another network between the inspect and the
+		// removal, so the inspected ID is what gets deleted.
 		stub := newDeleteStub(t, "netbird-ips", http.StatusNoContent)
 		setNetworkConfig(t)
 
@@ -197,7 +199,7 @@ func TestDeleteDockerNetwork(t *testing.T) {
 		require.Equal(t, http.StatusNoContent, recorder.Code, "requests: %v", stub.recorded())
 		require.Equal(t, []string{
 			"GET /v1.47/networks/netbird-ips",
-			"DELETE /v1.47/networks/netbird-ips",
+			"DELETE /v1.47/networks/netbird-ips-id",
 		}, stub.recorded())
 	})
 

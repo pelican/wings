@@ -170,9 +170,10 @@ var builtinNetworks = map[string]struct{}{
 // Deletes the docker network with the given name or ID. Docker's built-in
 // networks and the network Wings runs servers on cannot be removed.
 func deleteDockerNetwork(c *gin.Context) {
-	// Resolve the name first so that a network given by its ID is protected the
-	// same way as one given by name.
-	name, err := system.DockerNetworkName(c, c.Param("network"))
+	// Resolve the network first so that one given by its ID is protected the
+	// same way as one given by name, and so the removal below targets the
+	// network that was guarded rather than a later one reusing its name.
+	id, name, err := system.DockerNetworkIdentity(c, c.Param("network"))
 	if err != nil {
 		abortNetworkError(c, err)
 		return
@@ -196,7 +197,9 @@ func deleteDockerNetwork(c *gin.Context) {
 		return
 	}
 
-	if err := system.DeleteDockerNetwork(c, name); err != nil {
+	// Delete by ID: the name may have been reused by another network since the
+	// inspect above, and that replacement is not what the guards checked.
+	if err := system.DeleteDockerNetwork(c, id); err != nil {
 		abortNetworkError(c, err)
 		return
 	}

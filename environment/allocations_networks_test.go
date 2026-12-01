@@ -14,15 +14,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// networkStubClient returns a Docker client backed by a stub API that only
-// implements GET /networks/{name}, serving the given networks and recording
-// the inspected names. Anything else is answered with 404.
+// networkStubClient returns a Docker client for API 1.50 backed by a stub API
+// that only implements GET /networks/{name}, serving the given networks and
+// recording the inspected names. Anything else is answered with 404.
 func networkStubClient(t *testing.T, networks map[string]network.Inspect) (*client.Client, *[]string) {
+	t.Helper()
+	return networkStubClientAt(t, "1.50", networks)
+}
+
+// networkStubClientAt is networkStubClient for a specific API version, so the
+// version-dependent behaviour can be exercised.
+func networkStubClientAt(t *testing.T, apiVersion string, networks map[string]network.Inspect) (*client.Client, *[]string) {
 	t.Helper()
 
 	var inspected []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/v1.47")
+		path := strings.TrimPrefix(r.URL.Path, "/v"+apiVersion)
 		name, ok := strings.CutPrefix(path, "/networks/")
 		if r.Method != http.MethodGet || !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -44,7 +51,7 @@ func networkStubClient(t *testing.T, networks map[string]network.Inspect) (*clie
 
 	c, err := client.New(
 		client.WithHost("tcp://"+srv.Listener.Addr().String()),
-		client.WithAPIVersion("1.47"),
+		client.WithAPIVersion(apiVersion),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
@@ -263,6 +270,53 @@ func TestApplyNetworks(t *testing.T) {
 
 		require.Equal(t, netip.Addr{}, cfg.EndpointsConfig["foobar"].GlobalIPv6Address)
 		require.Equal(t, netip.Addr{}, cfg.EndpointsConfig["foobar"].IPv6Gateway)
+	})
+
+	t.Run("skips an IPv4 address on a network that has IPv4 disabled", func(t *testing.T) {
+		c, _ := networkStubClient(t, map[string]network.Inspect{
+			"foobar": {Network: network.Network{
+				Name:       "foobar",
+				EnableIPv6: true,
+				IPAM: network.IPAM{Config: []network.IPAMConfig{{
+					Subnet:  netip.MustParsePrefix("fd00:27::/64"),
+					Gateway: netip.MustParseAddr("fd00:27::1"),
+				}}},
+			}},
+		})
+		a := &Allocations{AdditionalNetworks: map[string]AdditionalNetwork{
+			"foobar": {IPv4Address: "10.27.0.42", IPv6Address: "fd00:27::42"},
+		}}
+		cfg := &network.NetworkingConfig{}
+
+		require.NoError(t, a.ApplyNetworks(context.Background(), cfg, c))
+
+		endpoint := cfg.EndpointsConfig["foobar"]
+		require.Equal(t, netip.Addr{}, endpoint.IPAddress)
+		require.Equal(t, netip.Addr{}, endpoint.IPAMConfig.IPv4Address)
+		require.Equal(t, netip.MustParseAddr("fd00:27::42"), endpoint.IPAMConfig.IPv6Address)
+	})
+
+	t.Run("applies an IPv4 address before API 1.48 where the flag is absent", func(t *testing.T) {
+		// The daemon cannot report a disabled IPv4 stack, so a zero
+		// EnableIPv4 must not drop the requested address.
+		c, _ := networkStubClientAt(t, "1.47", map[string]network.Inspect{
+			"foobar": {Network: network.Network{
+				Name: "foobar",
+				IPAM: network.IPAM{Config: []network.IPAMConfig{{
+					Subnet:  netip.MustParsePrefix("10.27.0.0/24"),
+					Gateway: netip.MustParseAddr("10.27.0.1"),
+				}}},
+			}},
+		})
+		a := &Allocations{AdditionalNetworks: map[string]AdditionalNetwork{
+			"foobar": {IPv4Address: "10.27.0.42"},
+		}}
+		cfg := &network.NetworkingConfig{}
+
+		require.NoError(t, a.ApplyNetworks(context.Background(), cfg, c))
+
+		require.Equal(t, netip.MustParseAddr("10.27.0.42"), cfg.EndpointsConfig["foobar"].IPAddress)
+		require.Equal(t, netip.MustParseAddr("10.27.0.42"), cfg.EndpointsConfig["foobar"].IPAMConfig.IPv4Address)
 	})
 
 	t.Run("attaches to a network without a static address", func(t *testing.T) {

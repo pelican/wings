@@ -12,6 +12,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
+	"github.com/moby/moby/client/pkg/versions"
 
 	"github.com/pelican/wings/config"
 )
@@ -30,6 +31,13 @@ func Docker() (*client.Client, error) {
 		_client, err = client.New(client.FromEnv)
 	})
 	return _client, errors.Wrap(err, "environment/docker: could not create client")
+}
+
+// APIVersionAtLeast reports whether the daemon negotiated an API version of at
+// least min. Until the first request has been made the client reports its own
+// maximum version rather than the daemon's, so only trust this after a request.
+func APIVersionAtLeast(cli *client.Client, min string) bool {
+	return !versions.LessThan(cli.ClientVersion(), min)
 }
 
 // ConfigureDocker configures the required network for the docker environment.

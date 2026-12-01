@@ -22,6 +22,7 @@ import (
 
 	"github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
+	"github.com/moby/moby/client/pkg/versions"
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/disk"
 	"github.com/shirou/gopsutil/v3/load"
@@ -359,8 +360,9 @@ func GetDockerNetworks(ctx context.Context) ([]DockerNetwork, error) {
 	}
 
 	out := make([]DockerNetwork, len(nets.Items))
+	ipv4Supported := apiVersionAtLeast(c, minEnableIPv4API)
 	for i := range nets.Items {
-		out[i] = dockerNetworkInfo(&nets.Items[i].Network)
+		out[i] = dockerNetworkInfo(&nets.Items[i].Network, ipv4Supported)
 	}
 
 	return out, nil
@@ -421,6 +423,13 @@ func (c *DockerNetworkCreate) Validate() error {
 	} else if len(c.Driver) > maxNetworkNameLength || !networkDriverPattern.MatchString(c.Driver) {
 		return fmt.Errorf("invalid network driver %q", c.Driver)
 	}
+
+	// Normalise the address fields so a whitespace-only value counts as unset,
+	// the same as the creation path reads them.
+	c.IPv4Range = strings.TrimSpace(c.IPv4Range)
+	c.IPv4Gateway = strings.TrimSpace(c.IPv4Gateway)
+	c.IPv6Range = strings.TrimSpace(c.IPv6Range)
+	c.IPv6Gateway = strings.TrimSpace(c.IPv6Gateway)
 
 	if err := validateNetworkRange("ipv4", c.IPv4Range, c.IPv4Gateway, c.IPv4Enabled()); err != nil {
 		return err
@@ -542,22 +551,23 @@ func CreateDockerNetwork(ctx context.Context, req DockerNetworkCreate) (DockerNe
 	if err != nil {
 		return DockerNetwork{}, err
 	}
-	return dockerNetworkInfo(&inspect.Network.Network), nil
+	return dockerNetworkInfo(&inspect.Network.Network, apiVersionAtLeast(c, minEnableIPv4API)), nil
 }
 
-// DockerNetworkName returns the name of the network with the given name or ID.
-func DockerNetworkName(ctx context.Context, idOrName string) (string, error) {
+// DockerNetworkIdentity returns the ID and name of the network with the given
+// name or ID.
+func DockerNetworkIdentity(ctx context.Context, idOrName string) (id, name string, err error) {
 	c, err := client.New(client.FromEnv)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer c.Close()
 
 	inspect, err := c.NetworkInspect(ctx, idOrName, client.NetworkInspectOptions{})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return inspect.Network.Name, nil
+	return inspect.Network.ID, inspect.Network.Name, nil
 }
 
 // DeleteDockerNetwork removes the network with the given name or ID.
@@ -576,12 +586,24 @@ func DeleteDockerNetwork(ctx context.Context, idOrName string) error {
 	return err
 }
 
-// dockerNetworkInfo maps a network to its API representation.
-func dockerNetworkInfo(nw *network.Network) DockerNetwork {
+// minEnableIPv4API is the first API version that accepts and reports a disabled
+// IPv4 stack on a network. Below it, every network has IPv4.
+const minEnableIPv4API = "1.48"
+
+// apiVersionAtLeast reports whether the daemon negotiated an API version of at
+// least min. Until the first request has been made the client reports its own
+// maximum version rather than the daemon's, so only trust this after a request.
+func apiVersionAtLeast(c *client.Client, min string) bool {
+	return !versions.LessThan(c.ClientVersion(), min)
+}
+
+// dockerNetworkInfo maps a network to its API representation. Before API 1.48
+// the daemon cannot report a disabled IPv4 stack, so IPv4 is assumed there.
+func dockerNetworkInfo(nw *network.Network, ipv4Supported bool) DockerNetwork {
 	target := DockerNetwork{
 		ID:          nw.ID,
 		Name:        nw.Name,
-		IPv4Enabled: nw.EnableIPv4,
+		IPv4Enabled: nw.EnableIPv4 || !ipv4Supported,
 		IPv6Enabled: nw.EnableIPv6,
 	}
 
