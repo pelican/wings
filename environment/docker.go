@@ -2,6 +2,7 @@ package environment
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
+	"github.com/moby/moby/client/pkg/versions"
 
 	"github.com/pelican/wings/config"
 )
@@ -32,11 +34,37 @@ func Docker() (*client.Client, error) {
 	return _client, errors.Wrap(err, "environment/docker: could not create client")
 }
 
+// minDockerAPIVersion is the oldest Docker API version Wings runs against,
+// which is Docker 29.0. Wings follows Docker's own support window: only the
+// current major line gets security advisories, everything older is
+// unmaintained, so features below this are used unconditionally.
+const minDockerAPIVersion = "1.52"
+
+// checkDockerVersion returns an error if the daemon is older than
+// minDockerAPIVersion.
+func checkDockerVersion(ctx context.Context, cli *client.Client) error {
+	version, err := cli.ServerVersion(ctx, client.ServerVersionOptions{})
+	if err != nil {
+		return errors.Wrap(err, "environment/docker: could not read the docker version")
+	}
+	if versions.LessThan(version.APIVersion, minDockerAPIVersion) {
+		return fmt.Errorf(
+			"environment/docker: docker %s is not supported, version 29.0 or newer is required (API %s, found %s)",
+			version.Version, minDockerAPIVersion, version.APIVersion,
+		)
+	}
+	return nil
+}
+
 // ConfigureDocker configures the required network for the docker environment.
 func ConfigureDocker(ctx context.Context) error {
 	// Ensure the required docker network exists on the system.
 	cli, err := Docker()
 	if err != nil {
+		return err
+	}
+
+	if err := checkDockerVersion(ctx, cli); err != nil {
 		return err
 	}
 

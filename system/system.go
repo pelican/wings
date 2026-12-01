@@ -4,13 +4,19 @@ package system
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"net/netip"
+	"regexp"
 	"runtime"
 	"strings"
-	
+
 	"golang.org/x/sys/unix"
 
+	"emperror.dev/errors"
+	"github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/api/types/network"
 
 	"github.com/acobaugh/osrelease"
 
@@ -98,6 +104,17 @@ type DockerDiskUsage struct {
 	ImagesActive   int64 `json:"images_active"`
 	ImagesSize     int64 `json:"images_size"`
 	BuildCacheSize int64 `json:"build_cache_size"`
+}
+
+type DockerNetwork struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	IPv4Enabled bool   `json:"ipv4_enabled"`
+	IPv6Enabled bool   `json:"ipv6_enabled"`
+	IPv4Range   string `json:"ipv4_range"`
+	IPv6Range   string `json:"ipv6_range"`
+	IPv4Gateway string `json:"ipv4_gateway"`
+	IPv6Gateway string `json:"ipv6_gateway"`
 }
 
 func GetSystemInformation() (*Information, error) {
@@ -327,6 +344,273 @@ func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Util
 		DiskUsed:    usedDiskSpace,
 		DiskDetails: diskDetails,
 	}, nil
+}
+
+func GetDockerNetworks(ctx context.Context) ([]DockerNetwork, error) {
+	c, err := client.New(client.FromEnv)
+	if err != nil {
+		return []DockerNetwork{}, err
+	}
+	defer c.Close()
+
+	nets, err := c.NetworkList(ctx, client.NetworkListOptions{})
+	if err != nil {
+		return []DockerNetwork{}, err
+	}
+
+	out := make([]DockerNetwork, len(nets.Items))
+	for i := range nets.Items {
+		out[i] = dockerNetworkInfo(&nets.Items[i].Network)
+	}
+
+	return out, nil
+}
+
+// DockerNetworkCreate is the request to create a network. Validate must be
+// called before it is passed on.
+type DockerNetworkCreate struct {
+	// Name of the network, matching Docker's network naming rules.
+	Name string `json:"name"`
+
+	// Driver of the network. Defaults to bridge.
+	Driver string `json:"driver"`
+
+	// EnableIPv4 defaults to enabled, EnableIPv6 defaults to disabled.
+	EnableIPv4 *bool `json:"enable_ipv4"`
+	EnableIPv6 *bool `json:"enable_ipv6"`
+
+	// IPv4Range and IPv6Range are the subnets to assign addresses from, with
+	// an optional gateway inside them.
+	IPv4Range   string `json:"ipv4_range"`
+	IPv4Gateway string `json:"ipv4_gateway"`
+	IPv6Range   string `json:"ipv6_range"`
+	IPv6Gateway string `json:"ipv6_gateway"`
+
+	// Internal restricts the network to containers on it.
+	Internal bool `json:"internal"`
+
+	// Attachable allows regular containers to attach to the network on swarm
+	// workers.
+	Attachable bool `json:"attachable"`
+
+	// Options are driver specific, for example an MTU for the bridge driver.
+	Options map[string]string `json:"options"`
+}
+
+var (
+	networkNamePattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+	networkDriverPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.\-/]*$`)
+)
+
+const (
+	maxNetworkNameLength = 255
+	maxNetworkOptions    = 32
+	maxNetworkOptionSize = 128
+)
+
+// Validate checks the request and fills in its defaults.
+func (c *DockerNetworkCreate) Validate() error {
+	c.Name = strings.TrimSpace(c.Name)
+	if len(c.Name) > maxNetworkNameLength || !networkNamePattern.MatchString(c.Name) {
+		return fmt.Errorf("invalid network name %q, expected letters, digits, '_', '.' or '-'", c.Name)
+	}
+
+	c.Driver = strings.TrimSpace(c.Driver)
+	if c.Driver == "" {
+		c.Driver = "bridge"
+	} else if len(c.Driver) > maxNetworkNameLength || !networkDriverPattern.MatchString(c.Driver) {
+		return fmt.Errorf("invalid network driver %q", c.Driver)
+	}
+
+	// Normalise the address fields so a whitespace-only value counts as unset,
+	// the same as the creation path reads them.
+	c.IPv4Range = strings.TrimSpace(c.IPv4Range)
+	c.IPv4Gateway = strings.TrimSpace(c.IPv4Gateway)
+	c.IPv6Range = strings.TrimSpace(c.IPv6Range)
+	c.IPv6Gateway = strings.TrimSpace(c.IPv6Gateway)
+
+	if err := validateNetworkRange("ipv4", c.IPv4Range, c.IPv4Gateway, c.IPv4Enabled()); err != nil {
+		return err
+	}
+	if err := validateNetworkRange("ipv6", c.IPv6Range, c.IPv6Gateway, c.IPv6Enabled()); err != nil {
+		return err
+	}
+
+	if len(c.Options) > maxNetworkOptions {
+		return fmt.Errorf("at most %d network options are supported", maxNetworkOptions)
+	}
+	for key, value := range c.Options {
+		if strings.TrimSpace(key) == "" || len(key) > maxNetworkOptionSize || len(value) > maxNetworkOptionSize {
+			return fmt.Errorf("invalid network option %q", key)
+		}
+	}
+
+	return nil
+}
+
+// IPv4Enabled reports whether IPv4 is enabled, which it is by default.
+func (c *DockerNetworkCreate) IPv4Enabled() bool {
+	return c.EnableIPv4 == nil || *c.EnableIPv4
+}
+
+// IPv6Enabled reports whether IPv6 is enabled, which it is not by default.
+func (c *DockerNetworkCreate) IPv6Enabled() bool {
+	return c.EnableIPv6 != nil && *c.EnableIPv6
+}
+
+// validateNetworkRange checks that a subnet and gateway are valid for the
+// family and that both are meaningful for the enabled families.
+func validateNetworkRange(family, subnet, gateway string, enabled bool) error {
+	subnet, gateway = strings.TrimSpace(subnet), strings.TrimSpace(gateway)
+	if subnet == "" {
+		if gateway != "" {
+			return fmt.Errorf("%s_gateway requires %s_range", family, family)
+		}
+		return nil
+	}
+	if !enabled {
+		return fmt.Errorf("%s_range was given but %s is disabled", family, family)
+	}
+
+	prefix, err := netip.ParsePrefix(subnet)
+	if err != nil {
+		return fmt.Errorf("invalid %s_range %q: %w", family, subnet, err)
+	}
+	if (family == "ipv4") != prefix.Addr().Is4() {
+		return fmt.Errorf("%s_range %q is not %s", family, subnet, family)
+	}
+
+	if gateway != "" {
+		addr, err := netip.ParseAddr(gateway)
+		if err != nil {
+			return fmt.Errorf("invalid %s_gateway %q: %w", family, gateway, err)
+		}
+		if (family == "ipv4") != addr.Is4() {
+			return fmt.Errorf("%s_gateway %q is not %s", family, gateway, family)
+		}
+		if !prefix.Contains(addr) {
+			return fmt.Errorf("%s_gateway %q is outside %s_range %q", family, gateway, family, subnet)
+		}
+	}
+
+	return nil
+}
+
+// CreateDockerNetwork creates the network described by req, which must have
+// been validated, and returns it as the daemon describes it.
+func CreateDockerNetwork(ctx context.Context, req DockerNetworkCreate) (DockerNetwork, error) {
+	c, err := client.New(client.FromEnv)
+	if err != nil {
+		return DockerNetwork{}, err
+	}
+	defer c.Close()
+
+	enableIPv4, enableIPv6 := req.IPv4Enabled(), req.IPv6Enabled()
+	create := client.NetworkCreateOptions{
+		Driver:     req.Driver,
+		EnableIPv4: &enableIPv4,
+		EnableIPv6: &enableIPv6,
+		Internal:   req.Internal,
+		Attachable: req.Attachable,
+		Options:    req.Options,
+	}
+
+	var ipam []network.IPAMConfig
+	for _, r := range []struct{ subnet, gateway string }{
+		{req.IPv4Range, req.IPv4Gateway},
+		{req.IPv6Range, req.IPv6Gateway},
+	} {
+		if r.subnet == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(r.subnet))
+		if err != nil {
+			return DockerNetwork{}, err
+		}
+		pool := network.IPAMConfig{Subnet: prefix}
+		if r.gateway != "" {
+			if pool.Gateway, err = netip.ParseAddr(strings.TrimSpace(r.gateway)); err != nil {
+				return DockerNetwork{}, err
+			}
+		}
+		ipam = append(ipam, pool)
+	}
+	if len(ipam) > 0 {
+		// Without a config Docker assigns a subnet from its default pools.
+		create.IPAM = &network.IPAM{Config: ipam}
+	}
+
+	res, err := c.NetworkCreate(ctx, req.Name, create)
+	if err != nil {
+		return DockerNetwork{}, err
+	}
+
+	inspect, err := c.NetworkInspect(ctx, res.ID, client.NetworkInspectOptions{})
+	if err != nil {
+		return DockerNetwork{}, err
+	}
+	return dockerNetworkInfo(&inspect.Network.Network), nil
+}
+
+// DockerNetworkIdentity returns the ID and name of the network with the given
+// name or ID.
+func DockerNetworkIdentity(ctx context.Context, idOrName string) (id, name string, err error) {
+	c, err := client.New(client.FromEnv)
+	if err != nil {
+		return "", "", err
+	}
+	defer c.Close()
+
+	inspect, err := c.NetworkInspect(ctx, idOrName, client.NetworkInspectOptions{})
+	if err != nil {
+		return "", "", err
+	}
+	return inspect.Network.ID, inspect.Network.Name, nil
+}
+
+// DeleteDockerNetwork removes the network with the given name or ID.
+func DeleteDockerNetwork(ctx context.Context, idOrName string) error {
+	if strings.TrimSpace(idOrName) == "" {
+		return errors.Wrap(errdefs.ErrInvalidArgument, "system: no network given")
+	}
+
+	c, err := client.New(client.FromEnv)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	_, err = c.NetworkRemove(ctx, idOrName, client.NetworkRemoveOptions{})
+	return err
+}
+
+// dockerNetworkInfo maps a network to its API representation.
+func dockerNetworkInfo(nw *network.Network) DockerNetwork {
+	target := DockerNetwork{
+		ID:          nw.ID,
+		Name:        nw.Name,
+		IPv4Enabled: nw.EnableIPv4,
+		IPv6Enabled: nw.EnableIPv6,
+	}
+
+	for _, cfg := range nw.IPAM.Config {
+		if cfg.Subnet.IsValid() {
+			if cfg.Subnet.Addr().Is4() {
+				target.IPv4Range = cfg.Subnet.String()
+			} else if cfg.Subnet.Addr().Is6() {
+				target.IPv6Range = cfg.Subnet.String()
+			}
+		}
+		if cfg.Gateway.IsValid() {
+			if cfg.Gateway.Is4() {
+				target.IPv4Gateway = cfg.Gateway.String()
+			} else if cfg.Gateway.Is6() {
+				target.IPv6Gateway = cfg.Gateway.String()
+			}
+		}
+	}
+
+	return target
 }
 
 func GetDockerDiskUsage(ctx context.Context) (*DockerDiskUsage, error) {

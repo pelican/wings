@@ -293,10 +293,10 @@ func (e *Environment) Create() error {
 	}
 
 	cfg := config.Get()
-	a := e.Configuration.Allocations()
+	networkAllocations := e.Configuration.Allocations()
 	evs := e.Configuration.EnvironmentVariables()
 
-	portBindings, err := a.DockerBindings()
+	portBindings, err := networkAllocations.DockerBindings()
 	if err != nil {
 		return errors.WithStackIf(err)
 	}
@@ -307,7 +307,7 @@ func (e *Environment) Create() error {
 	}
 
 	// If port is 0 then we have a server with no allocation and this should stay 127.0.0.1 and not the docker network interface ip.
-	if a.DefaultMapping.Port != 0 {
+	if networkAllocations.DefaultMapping.Port != 0 {
 		for i, v := range evs {
 			// Convert 127.0.0.1 to the pelican0 network interface if the environment is Docker
 			// so that the server operates as expected.
@@ -349,12 +349,12 @@ func (e *Environment) Create() error {
 	}
 
 	networkMode := container.NetworkMode(cfg.Docker.Network.Mode)
-	if a.ForceOutgoingIP {
+	if networkAllocations.ForceOutgoingIP {
 		// We can't use ForceOutgoingIP if we made a server with no allocation
-		if a.DefaultMapping.Port != 0 {
+		if networkAllocations.DefaultMapping.Port != 0 {
 			enableIPv6 := false
 			e.log().Debug("environment/docker: forcing outgoing IP address")
-			networkName := "ip-" + strings.ReplaceAll(strings.ReplaceAll(a.DefaultMapping.Ip, ".", "-"), ":", "-")
+			networkName := "ip-" + strings.ReplaceAll(strings.ReplaceAll(networkAllocations.DefaultMapping.Ip, ".", "-"), ":", "-")
 			networkMode = container.NetworkMode(networkName)
 
 			if _, err := e.client.NetworkInspect(ctx, networkName, client.NetworkInspectOptions{}); err != nil {
@@ -372,7 +372,7 @@ func (e *Environment) Create() error {
 					Options: map[string]string{
 						"encryption": "false",
 						"com.docker.network.bridge.default_bridge": "false",
-						"com.docker.network.host_ipv4":             a.DefaultMapping.Ip,
+						"com.docker.network.host_ipv4":             networkAllocations.DefaultMapping.Ip,
 					},
 				}); err != nil {
 					return err
@@ -419,7 +419,7 @@ func (e *Environment) Create() error {
 		UsernsMode:  container.UsernsMode(cfg.Docker.UsernsMode),
 	}
 
-	var netConf *network.NetworkingConfig // nil when no networking config is needed
+	netConf := &network.NetworkingConfig{}
 	if serverNetConfig := config.Get().Docker.Network; serverNetConfig.Driver == "macvlan" {
 		defaultMapping := e.Config().Allocations().DefaultMapping
 		e.log().Debug("Set macvlan " + serverNetConfig.Name + " IP to " + defaultMapping.Ip)
@@ -428,6 +428,24 @@ func (e *Environment) Create() error {
 			return err
 		}
 		netConf = nc
+	}
+	// Docker attaches a container only to the networks in this config once it
+	// lists any, so the primary network from the network mode has to be here
+	// as well for additional networks to be added alongside it rather than
+	// replacing it.
+	addPrimaryNetwork(netConf, networkMode)
+	// Host, none and container modes have no network of their own, so no
+	// endpoint can be attached to them.
+	if primaryEndpointKey(networkMode) != "" {
+		if err = networkAllocations.ApplyNetworks(ctx, netConf, e.client); err != nil {
+			return err
+		}
+	} else if len(networkAllocations.AdditionalNetworks) > 0 {
+		e.log().Warn("environment/docker: additional networks are ignored in host, none and container network modes")
+	}
+
+	if len(netConf.EndpointsConfig) == 0 { // If there was no need to configure any additional endpoints
+		netConf = nil
 	}
 	// Pass the networkings configuration or nil if none required
 	if _, err := e.client.ContainerCreate(ctx, client.ContainerCreateOptions{
@@ -747,6 +765,53 @@ func formatDockerProgress(current, total int64, units string) string {
 		humanize.IBytes(uint64(current)),
 		humanize.IBytes(uint64(total)),
 	)
+}
+
+// primaryEndpointKey returns the key the container's primary network has to
+// use in NetworkingConfig.EndpointsConfig, which is the network name the
+// network mode resolves to. Host, none and container modes are not networks of
+// their own and cannot be combined with anything else, so they return "".
+func primaryEndpointKey(mode container.NetworkMode) string {
+	// NetworkMode.IsHost is always false on Windows, so match the modes by name
+	// to keep the result the same on every platform.
+	switch key := mode.NetworkName(); key {
+	case "host", "none", "container":
+		return ""
+	case "":
+		// An empty mode is what the daemon turns into the default network.
+		return "default"
+	default:
+		return key
+	}
+}
+
+// addPrimaryNetwork makes sure the container's primary network is present in
+// cfg. Docker only attaches a container to the networks listed in
+// EndpointsConfig once any are listed, so without this an additional network
+// would silently replace the primary one. An entry that is already there, for
+// example the macvlan endpoint with its static IP, is kept as it is, and an
+// empty one is filled in by ApplyNetworks if the allocation gives the primary
+// network a static address.
+//
+// The primary endpoint also gets the highest gateway priority. Docker gives the
+// default route to the endpoint with the highest priority and falls back to
+// sorting by network name, so without it an additional network such as "aaa"
+// would take the route from the forced outgoing IP network.
+func addPrimaryNetwork(cfg *network.NetworkingConfig, mode container.NetworkMode) {
+	key := primaryEndpointKey(mode)
+	if key == "" {
+		return
+	}
+	if cfg.EndpointsConfig == nil {
+		cfg.EndpointsConfig = make(map[string]*network.EndpointSettings)
+	}
+
+	endpoint := cfg.EndpointsConfig[key]
+	if endpoint == nil {
+		endpoint = &network.EndpointSettings{}
+		cfg.EndpointsConfig[key] = endpoint
+	}
+	endpoint.GwPriority = 1
 }
 
 // MacvlanNetworkingConfig returns the endpoint configuration that pins a
