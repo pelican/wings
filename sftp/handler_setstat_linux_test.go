@@ -49,11 +49,10 @@ func TestSetstatAppliesTimesToDirectory(t *testing.T) {
 
 	atime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	mtime := time.Date(2021, 6, 7, 8, 9, 10, 0, time.UTC)
-	request := pkgsftp.NewRequest("Setstat", "/dir")
-	request.Flags = 8 // SSH_FILEXFER_ATTR_ACMODTIME
-	request.Attrs = make([]byte, 8)
-	binary.BigEndian.PutUint32(request.Attrs[0:], uint32(atime.Unix()))
-	binary.BigEndian.PutUint32(request.Attrs[4:], uint32(mtime.Unix()))
+	attrs := make([]byte, 8)
+	binary.BigEndian.PutUint32(attrs[0:], uint32(atime.Unix()))
+	binary.BigEndian.PutUint32(attrs[4:], uint32(mtime.Unix()))
+	request := setstatRequest(t, "/dir", 8, attrs) // SSH_FILEXFER_ATTR_ACMODTIME
 
 	if err := h.Filecmd(request); !errors.Is(err, pkgsftp.ErrSSHFxOk) {
 		t.Fatalf("expected setstat to succeed, got %v", err)
