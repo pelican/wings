@@ -164,16 +164,15 @@ func TestHandlerRejectsMalformedSetstatAttributes(t *testing.T) {
 		permissions: []string{PermissionFileUpdate},
 		logger:      log.WithField("test", t.Name()),
 	}
-	request := pkgsftp.NewRequest("Setstat", "/")
-	request.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
+	request := setstatRequest(t, "/", 1, nil) // SSH_FILEXFER_ATTR_SIZE with no size
 
 	if err := h.Filecmd(request); !errors.Is(err, pkgsftp.ErrSSHFxBadMessage) {
 		t.Fatalf("expected bad message, got %v", err)
 	}
 
-	request.Flags = sftpAttributeExtended
-	request.Attrs = make([]byte, 4)
-	binary.BigEndian.PutUint32(request.Attrs, ^uint32(0))
+	attrs := make([]byte, 4)
+	binary.BigEndian.PutUint32(attrs, ^uint32(0))
+	request = setstatRequest(t, "/", sftpAttributeExtended, attrs)
 	if err := h.Filecmd(request); !errors.Is(err, pkgsftp.ErrSSHFxBadMessage) {
 		t.Fatalf("expected extended attributes to be rejected, got %v", err)
 	}
@@ -192,10 +191,9 @@ func TestSetstatMode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			request := pkgsftp.NewRequest("Setstat", "/test")
-			request.Flags = 4 // SSH_FILEXFER_ATTR_PERMISSIONS
-			request.Attrs = make([]byte, 4)
-			binary.BigEndian.PutUint32(request.Attrs, tt.mode)
+			attrs := make([]byte, 4)
+			binary.BigEndian.PutUint32(attrs, tt.mode)
+			request := setstatRequest(t, "/test", 4, attrs) // SSH_FILEXFER_ATTR_PERMISSIONS
 
 			mode, err := setstatMode(request)
 			if err != nil {
@@ -323,11 +321,10 @@ func TestSetstatAppliesTimes(t *testing.T) {
 
 	atime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	mtime := time.Date(2021, 6, 7, 8, 9, 10, 0, time.UTC)
-	request := pkgsftp.NewRequest("Setstat", "/test.txt")
-	request.Flags = 8 // SSH_FILEXFER_ATTR_ACMODTIME
-	request.Attrs = make([]byte, 8)
-	binary.BigEndian.PutUint32(request.Attrs[0:], uint32(atime.Unix()))
-	binary.BigEndian.PutUint32(request.Attrs[4:], uint32(mtime.Unix()))
+	attrs := make([]byte, 8)
+	binary.BigEndian.PutUint32(attrs[0:], uint32(atime.Unix()))
+	binary.BigEndian.PutUint32(attrs[4:], uint32(mtime.Unix()))
+	request := setstatRequest(t, "/test.txt", 8, attrs) // SSH_FILEXFER_ATTR_ACMODTIME
 
 	if err := h.Filecmd(request); !errors.Is(err, pkgsftp.ErrSSHFxOk) {
 		t.Fatalf("expected setstat to succeed, got %v", err)
@@ -343,11 +340,11 @@ func TestSetstatAppliesTimes(t *testing.T) {
 		t.Fatalf("expected mode 0755 to be kept, got %04o", st.Mode().Perm())
 	}
 
-	request.Flags = 4 | 8 // SSH_FILEXFER_ATTR_PERMISSIONS | SSH_FILEXFER_ATTR_ACMODTIME
-	request.Attrs = make([]byte, 12)
-	binary.BigEndian.PutUint32(request.Attrs[0:], 0o600)
-	binary.BigEndian.PutUint32(request.Attrs[4:], uint32(atime.Unix()))
-	binary.BigEndian.PutUint32(request.Attrs[8:], uint32(atime.Unix()))
+	attrs = make([]byte, 12)
+	binary.BigEndian.PutUint32(attrs[0:], 0o600)
+	binary.BigEndian.PutUint32(attrs[4:], uint32(atime.Unix()))
+	binary.BigEndian.PutUint32(attrs[8:], uint32(atime.Unix()))
+	request = setstatRequest(t, "/test.txt", 4|8, attrs) // SSH_FILEXFER_ATTR_PERMISSIONS | SSH_FILEXFER_ATTR_ACMODTIME
 
 	if err := h.Filecmd(request); !errors.Is(err, pkgsftp.ErrSSHFxOk) {
 		t.Fatalf("expected setstat to succeed, got %v", err)
