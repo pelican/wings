@@ -64,12 +64,36 @@ func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.Networking
 			IPAMConfig: &network.EndpointIPAMConfig{},
 		}
 
+		var v4Gateway, v6Gateway netip.Addr
+		for _, v := range result.Network.IPAM.Config {
+			if v.Gateway.IsValid() && v.Gateway.Is4() && !v4Gateway.IsValid() {
+				v4Gateway = v.Gateway
+			} else if v.Gateway.IsValid() && v.Gateway.Is6() && !v6Gateway.IsValid() {
+				v6Gateway = v.Gateway
+			}
+		}
+
+		endpoint.Gateway = v4Gateway
+		endpoint.IPv6Gateway = v6Gateway
+
 		if result.Network.EnableIPv4 && details.IPv4Address != "" {
-			// netip.ParseAddr() todo
+			addr, err := netip.ParseAddr(details.IPv4Address)
+			if err != nil {
+				return fmt.Errorf("failed to parse IPv4 address %s: %s", details.IPv4Address, err)
+			}
+
+			endpoint.IPAddress = addr
+			endpoint.IPAMConfig.IPv4Address = addr
 		}
 
 		if result.Network.EnableIPv6 && details.IPv6Address != "" {
-			// netip.ParseAddr() todo
+			addr, err := netip.ParseAddr(details.IPv6Address)
+			if err != nil {
+				return fmt.Errorf("failed to parse IPv6 address %s: %s", details.IPv6Address, err)
+			}
+
+			endpoint.GlobalIPv6Address = addr
+			endpoint.IPAMConfig.IPv6Address = addr
 		}
 
 		cfg.EndpointsConfig[networkId] = endpoint

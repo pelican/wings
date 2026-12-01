@@ -419,7 +419,7 @@ func (e *Environment) Create() error {
 		UsernsMode:  container.UsernsMode(cfg.Docker.UsernsMode),
 	}
 
-	var netConf = &network.NetworkingConfig{}
+	netConf := &network.NetworkingConfig{}
 	if serverNetConfig := config.Get().Docker.Network; serverNetConfig.Driver == "macvlan" {
 		defaultMapping := e.Config().Allocations().DefaultMapping
 		e.log().Debug("Set macvlan " + serverNetConfig.Name + " IP to " + defaultMapping.Ip)
@@ -429,6 +429,16 @@ func (e *Environment) Create() error {
 		}
 		netConf = nc
 	}
+	// Docker attaches a container only to the networks in this config once it
+	// lists any, so the primary network from the network mode has to be here
+	// as well for additional networks to be added alongside it rather than
+	// replacing it.
+	addPrimaryNetwork(netConf, networkMode)
+	err = networkAllocations.ApplyNetworks(ctx, netConf, e.client)
+	if err != nil {
+		return err
+	}
+
 	if len(netConf.EndpointsConfig) == 0 { // If there was no need to configure any additional endpoints
 		netConf = nil
 	}
@@ -750,6 +760,43 @@ func formatDockerProgress(current, total int64, units string) string {
 		humanize.IBytes(uint64(current)),
 		humanize.IBytes(uint64(total)),
 	)
+}
+
+// primaryEndpointKey returns the key the container's primary network has to
+// use in NetworkingConfig.EndpointsConfig, which is the network name the
+// network mode resolves to. Host, none and container modes are not networks of
+// their own and cannot be combined with anything else, so they return "".
+func primaryEndpointKey(mode container.NetworkMode) string {
+	// NetworkMode.IsHost is always false on Windows, so match the modes by name
+	// to keep the result the same on every platform.
+	switch key := mode.NetworkName(); key {
+	case "host", "none", "container":
+		return ""
+	case "":
+		// An empty mode is what the daemon turns into the default network.
+		return "default"
+	default:
+		return key
+	}
+}
+
+// addPrimaryNetwork makes sure the container's primary network is present in
+// cfg. Docker only attaches a container to the networks listed in
+// EndpointsConfig once any are listed, so without this an additional network
+// would silently replace the primary one. An entry that is already there, for
+// example the macvlan endpoint with its static IP, is left alone.
+func addPrimaryNetwork(cfg *network.NetworkingConfig, mode container.NetworkMode) {
+	key := primaryEndpointKey(mode)
+	if key == "" {
+		return
+	}
+	if cfg.EndpointsConfig == nil {
+		cfg.EndpointsConfig = make(map[string]*network.EndpointSettings)
+	}
+	if _, ok := cfg.EndpointsConfig[key]; ok {
+		return
+	}
+	cfg.EndpointsConfig[key] = &network.EndpointSettings{}
 }
 
 // MacvlanNetworkingConfig returns the endpoint configuration that pins a

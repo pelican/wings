@@ -7,7 +7,7 @@ import (
 	"net"
 	"runtime"
 	"strings"
-	
+
 	"golang.org/x/sys/unix"
 
 	"github.com/moby/moby/api/types/image"
@@ -98,6 +98,17 @@ type DockerDiskUsage struct {
 	ImagesActive   int64 `json:"images_active"`
 	ImagesSize     int64 `json:"images_size"`
 	BuildCacheSize int64 `json:"build_cache_size"`
+}
+
+type DockerNetwork struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	IPv4Enabled bool   `json:"ipv4_enabled"`
+	IPv6Enabled bool   `json:"ipv6_enabled"`
+	IPv4Range   string `json:"ipv4_range"`
+	IPv6Range   string `json:"ipv6_range"`
+	IPv4Gateway string `json:"ipv4_gateway"`
+	IPv6Gateway string `json:"ipv6_gateway"`
 }
 
 func GetSystemInformation() (*Information, error) {
@@ -327,6 +338,47 @@ func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Util
 		DiskUsed:    usedDiskSpace,
 		DiskDetails: diskDetails,
 	}, nil
+}
+
+func GetDockerNetworks(ctx context.Context) ([]DockerNetwork, error) {
+	c, err := client.New(client.FromEnv)
+	if err != nil {
+		return []DockerNetwork{}, err
+	}
+	defer c.Close()
+
+	nets, err := c.NetworkList(ctx, client.NetworkListOptions{})
+	if err != nil {
+		return []DockerNetwork{}, err
+	}
+
+	out := make([]DockerNetwork, len(nets.Items))
+	for i, network := range nets.Items {
+		target := &out[i]
+		target.ID = network.ID
+		target.Name = network.Name
+		target.IPv4Enabled = network.EnableIPv4
+		target.IPv6Enabled = network.EnableIPv6
+
+		for _, cfg := range network.IPAM.Config {
+			if cfg.Subnet.IsValid() {
+				if cfg.Subnet.Addr().Is4() {
+					target.IPv4Range = cfg.Subnet.String()
+				} else if cfg.Subnet.Addr().Is6() {
+					target.IPv6Range = cfg.Subnet.String()
+				}
+			}
+			if cfg.Gateway.IsValid() {
+				if cfg.Gateway.Is4() {
+					target.IPv4Gateway = cfg.Gateway.String()
+				} else if cfg.Gateway.Is6() {
+					target.IPv6Gateway = cfg.Gateway.String()
+				}
+			}
+		}
+	}
+
+	return out, nil
 }
 
 func GetDockerDiskUsage(ctx context.Context) (*DockerDiskUsage, error) {
