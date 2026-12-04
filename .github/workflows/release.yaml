@@ -11,7 +11,6 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
-      packages: write
 
     steps:
       - name: Code Checkout
@@ -22,39 +21,52 @@ jobs:
         with:
           go-version: "1.27.4"
 
+      - name: Validate release tag format
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ ! "${REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: ${REF}" >&2
+            exit 1
+          fi
+
       - name: Build release binaries
         env:
           CGO_ENABLED: 0
           REF: ${{ github.ref }}
         run: |
-          GOARCH=amd64 go build -o dist/wings_linux_amd64 -v -trimpath -ldflags="-s -w -X github.com/pelican/wings/system.Version=${REF:11}" github.com/pelican/wings
+          VERSION="${REF#refs/tags/v}"
+          GOARCH=amd64 go build -o dist/wings_linux_amd64 -v -trimpath -ldflags="-s -w -X github.com/pelican/wings/system.Version=${VERSION}" github.com/pelican/wings
           chmod 755 dist/wings_linux_amd64
-          GOARCH=arm64 go build -o dist/wings_linux_arm64 -v -trimpath -ldflags="-s -w -X github.com/pelican/wings/system.Version=${REF:11}" github.com/pelican/wings
+          GOARCH=arm64 go build -o dist/wings_linux_arm64 -v -trimpath -ldflags="-s -w -X github.com/pelican/wings/system.Version=${VERSION}" github.com/pelican/wings
           chmod 755 dist/wings_linux_arm64
 
       - name: Extract changelog
         env:
           REF: ${{ github.ref }}
         run: |
-          sed -n "/^## ${REF:10}/,/^## /{/^## /b;p}" CHANGELOG.md > ./RELEASE_CHANGELOG
+          TAG="${REF#refs/tags/}"
+          sed -n "/^## ${TAG}/,/^## /{/^## /b;p}" CHANGELOG.md > ./RELEASE_CHANGELOG
 
       - name: Create checksum and add to changelog
         run: |
-          SUM=`cd dist && sha256sum wings_linux_amd64`
-          SUM2=`cd dist && sha256sum wings_linux_arm64`
-          echo -e "\n#### SHA256 Checksum\n\`\`\`\n$SUM\n$SUM2\n\`\`\`\n" >> ./RELEASE_CHANGELOG
-          echo -e "$SUM\n$SUM2" > checksums.txt
+          SUM="$(cd dist && sha256sum wings_linux_amd64)"
+          SUM2="$(cd dist && sha256sum wings_linux_arm64)"
+          echo -e "\n#### SHA256 Checksum\n\`\`\`\n${SUM}\n${SUM2}\n\`\`\`\n" >> ./RELEASE_CHANGELOG
+          echo -e "${SUM}\n${SUM2}" > checksums.txt
 
       - name: Create release branch
         env:
           REF: ${{ github.ref }}
         run: |
-          BRANCH=release/${REF:10}
+          TAG="${REF#refs/tags/}"
+          VERSION="${REF#refs/tags/v}"
+          BRANCH="release/${TAG}"
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git checkout -b ${BRANCH}
-          git push -u origin ${BRANCH}
-          sed -i "s/var Version = \".*\"/var Version = \"${REF:11}\"/" system/const.go
+          git checkout -b "${BRANCH}"
+          git push -u origin "${BRANCH}"
+          sed -i "s/var Version = \".*\"/var Version = \"${VERSION}\"/" system/const.go
           git add system/const.go
           git commit -m "bump version for release"
           git push
