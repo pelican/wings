@@ -100,6 +100,7 @@ func (t *Transfer) PushArchiveToTarget(url, token string, backups []string) ([]b
 		ch := make(chan error, 1)
 		go func() {
 			defer close(ch)
+			defer src.Close()
 
 			if _, err := io.Copy(dest, mainTee); err != nil {
 				ch <- fmt.Errorf("failed to stream archive to destination: %w", err)
