@@ -148,8 +148,7 @@ func (s *Server) Backup(b backup.BackupInterface) error {
 // If truncate is true the server's files are deleted first, once the server has
 // stopped.
 func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, truncate bool) (err error) {
-	wasSuspended := s.IsSuspended()
-	s.Config().SetSuspended(true)
+	wasSuspended := s.Config().SwapSuspended(true)
 	// Send an API call to the Panel once this function is done running so that the
 	// Panel is informed of the restoration status of this backup. Deferred calls run
 	// last to first, so this runs after the server is unsuspended and no longer
