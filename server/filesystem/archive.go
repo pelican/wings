@@ -422,6 +422,9 @@ func (a *Archive) addToArchive(p, rel string) error {
 	if err := a.writeHeader(header); err != nil {
 		return err
 	}
+	if header.Size == 0 {
+		return nil
+	}
 
 	// If the buffer size is larger than the file size, create a smaller buffer to hold the file.
 	var buf []byte

@@ -63,6 +63,9 @@ func (f *quotaFile) Write(p []byte) (int, error) {
 }
 
 func (f *quotaFile) WriteAt(p []byte, off int64) (int, error) {
+	if f.append {
+		return f.Write(p)
+	}
 	if off < 0 || len(p) == 0 {
 		return f.File.WriteAt(p, off)
 	}

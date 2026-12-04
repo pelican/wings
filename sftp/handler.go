@@ -204,6 +204,11 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	if !h.can(permission) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
+	// Reject exclusive-create requests (SSH_FXF_CREAT | SSH_FXF_EXCL) when the file
+	// already exists so we never open or truncate an existing file.
+	if permission == PermissionFileUpdate && request.Pflags().Creat && request.Pflags().Excl {
+		return nil, sftp.ErrSSHFxFailure
+	}
 	slot := h.openFile()
 	if slot == nil {
 		return nil, sftp.ErrSSHFxFailure
@@ -371,6 +376,9 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			l.WithField("error", err).Error("failed to remove directory")
 			return sftp.ErrSSHFxFailure
 		}
+		if _, statErr := h.fs.Stat(p); statErr == nil {
+			return sftp.ErrSSHFxPermissionDenied
+		}
 		h.events.MustLog(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
 		return sftp.ErrSSHFxOk
 	// Handle requests to create a new Directory.
@@ -411,6 +419,9 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			}
 			l.WithField("error", err).Error("failed to remove a file")
 			return sftp.ErrSSHFxFailure
+		}
+		if _, statErr := h.fs.Stat(request.Filepath); statErr == nil {
+			return sftp.ErrSSHFxPermissionDenied
 		}
 		h.events.MustLog(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
 		return sftp.ErrSSHFxOk
