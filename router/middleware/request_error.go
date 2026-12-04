@@ -108,12 +108,22 @@ func (re *RequestError) Error() string {
 }
 
 // redactURL returns a string representation of u with any sensitive "token"
-// query parameter value replaced by "***".
+// query parameter value replaced by "***". If the query string is malformed
+// and cannot be parsed safely, the entire query string is omitted so a token
+// cannot leak in logs.
 func redactURL(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
-	q := u.Query()
+	if u.RawQuery == "" {
+		return u.String()
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		clone := *u
+		clone.RawQuery = ""
+		return clone.String()
+	}
 	if !q.Has("token") {
 		return u.String()
 	}
