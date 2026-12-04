@@ -8,7 +8,7 @@ import (
 	"strconv"
 
 	"github.com/apex/log"
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/container"
 
 	"github.com/pelican/wings/config"
 )
@@ -110,11 +110,11 @@ func boolPtr(b bool) *bool {
 // that Docker understands.
 func (l Limits) AsContainerResources() container.Resources {
 	pids := l.ProcessLimit()
+
 	resources := container.Resources{
 		Memory:            l.BoundedMemoryLimit(),
 		MemoryReservation: l.MemoryLimit * 1024 * 1024,
 		MemorySwap:        l.ConvertedSwap(),
-		OomKillDisable:    boolPtr(!l.OOMKiller),
 		PidsLimit:         &pids,
 	}
 
@@ -123,14 +123,29 @@ func (l Limits) AsContainerResources() container.Resources {
 		resources.BlkioWeight = l.IoWeight
 	}
 
+	// If the user wants to disable the OOM killer, we need to handle it differently
+	// depending on the cgroup version. Docker rejects the OomKillDisable option on
+	// hosts running cgroup v2, so only send it when the legacy hierarchy is in use.
+	if !l.OOMKiller {
+		if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
+			resources.OomKillDisable = boolPtr(true)
+		}
+	}
+
 	// If the CPU Limit is not set, don't send any of these fields through. Providing
 	// them seems to break some Java services that try to read the available processors.
 	//
 	// @see https://github.com/pterodactyl/panel/issues/3988
 	if l.CpuLimit > 0 {
-		resources.CPUQuota = l.CpuLimit * 1_000
-		resources.CPUPeriod = 100_000
-		resources.CPUShares = 1024
+		cfg := config.Get().Docker
+		period := cfg.CpuPeriodMicroseconds()
+		quota := l.CpuLimit * period / 100
+			if quota < 1_000 {
+				quota = 1_000
+			}
+        resources.CPUQuota = quota
+		resources.CPUPeriod = period
+		resources.CPUShares = cfg.CpuShares
 	}
 
 	// Similar to above, don't set the specific assigned CPUs if we didn't actually limit
