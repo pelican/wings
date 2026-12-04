@@ -573,7 +573,21 @@ func WriteToDisk(c *Configuration) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(c.path)
+	targetPath := c.path
+	if resolved, err := filepath.EvalSymlinks(c.path); err == nil {
+		targetPath = resolved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if st, lerr := os.Lstat(c.path); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+		if linkTarget, rerr := os.Readlink(c.path); rerr == nil {
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(c.path), linkTarget)
+			}
+			targetPath = linkTarget
+		}
+	}
+
+	dir := filepath.Dir(targetPath)
 	tmp, err := os.CreateTemp(dir, ".config-*.yml.tmp")
 	if err != nil {
 		return err
@@ -600,7 +614,7 @@ func WriteToDisk(c *Configuration) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, c.path); err != nil {
+	if err := os.Rename(tmpPath, targetPath); err != nil {
 		return err
 	}
 	cleanup = false
