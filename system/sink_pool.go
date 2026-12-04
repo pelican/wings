@@ -2,6 +2,7 @@ package system
 
 import (
 	"sync"
+	"time"
 )
 
 // SinkName represents one of the registered sinks for a server.
@@ -98,19 +99,37 @@ func (p *SinkPool) Push(data []byte) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	var wg sync.WaitGroup
 	for _, c := range p.sinks {
+		// Fast path: deliver immediately without spawning a goroutine or timer.
 		select {
 		case c <- data:
+			continue
 		default:
-			// Drop the oldest buffered entry non-blockingly and retry once.
-			select {
-			case <-c:
-			default:
-			}
+		}
+
+		// Slow path: wait briefly for unbuffered or temporarily full sinks
+		// (e.g. event bus listeners), then drop the oldest buffered entry
+		// non-blockingly without ever blocking on <-c or c <- data.
+		wg.Add(1)
+		go func(c chan []byte) {
+			defer wg.Done()
+			timer := time.NewTimer(10 * time.Millisecond)
+			defer timer.Stop()
+
 			select {
 			case c <- data:
-			default:
+			case <-timer.C:
+				select {
+				case <-c:
+				default:
+				}
+				select {
+				case c <- data:
+				default:
+				}
 			}
-		}
+		}(c)
 	}
+	wg.Wait()
 }
