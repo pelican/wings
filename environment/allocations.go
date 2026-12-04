@@ -47,7 +47,7 @@ type Allocations struct {
 	// Mappings, keyed by IP and then by port. Valid values are "tcp", "udp" and "both". Any
 	// port that is not listed here, or that has an unrecognised value, is exposed over both
 	// TCP and UDP, which keeps payloads from Panels that predate this field working as before.
-	Protocols map[string]map[int]string `json:"protocols"`
+	Protocols map[string]map[int]string `json:"protocols,omitempty"`
 }
 
 // protocolsFor returns the transport protocols that the given IP and port should be exposed
