@@ -269,16 +269,26 @@ func (fs *Filesystem) openForArchive(p string, size int64) (iofs.File, error) {
 		_ = f.Close()
 		return nil, &Error{code: ErrCodeNotRegular, resolved: p}
 	}
-	return &limitedFile{File: f, r: io.LimitReader(f, size)}, nil
+	return &limitedFile{file: f, r: io.LimitReader(f, size)}, nil
 }
 
+// limitedFile wraps an *os.File without embedding it so io.Copy cannot bypass
+// the io.LimitReader via (*os.File).WriteTo.
 type limitedFile struct {
-	*os.File
-	r io.Reader
+	file *os.File
+	r    io.Reader
 }
 
 func (f *limitedFile) Read(p []byte) (int, error) {
 	return f.r.Read(p)
+}
+
+func (f *limitedFile) Stat() (os.FileInfo, error) {
+	return f.file.Stat()
+}
+
+func (f *limitedFile) Close() error {
+	return f.file.Close()
 }
 
 // SpaceAvailableForDecompression returns an ErrCodeDiskSpace error when the files
@@ -440,7 +450,16 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractOptions) er
 		if err := checkArchiveEntryName(f.NameInArchive); err != nil {
 			return err
 		}
-		p := filepath.Join(opts.dir, f.NameInArchive)
+		cleanedName := filepath.Clean(f.NameInArchive)
+		if cleanedName != "." && !filepath.IsLocal(cleanedName) {
+			return errors.Errorf("server/filesystem: decompress: archive entry escapes target directory: %q", f.NameInArchive)
+		}
+		// Reject entries traversing through a symlink inside the extraction directory
+		// (e.g. a symlink entry "jump -> .." followed by "jump/victim.txt").
+		if err := ensureNoSymlinkParent(root, opts.dir, cleanedName); err != nil {
+			return err
+		}
+		p := filepath.Join(opts.dir, cleanedName)
 		if err := fs.IsIgnored(p); err != nil {
 			return nil
 		}
@@ -461,6 +480,11 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractOptions) er
 			// the archive. Whatever it points to, os.Root prevents Wings from following it
 			// outside the server's data directory.
 			if f.LinkTarget != "" {
+				if normalize(opts.dir) != "." {
+					if filepath.IsAbs(f.LinkTarget) || !filepath.IsLocal(filepath.Clean(filepath.Join(filepath.Dir(cleanedName), f.LinkTarget))) {
+						return nil
+					}
+				}
 				p2 := normalize(p)
 				if err := fs.mkdirAll(filepath.Dir(p2), 0o755); err != nil {
 					return nil
@@ -504,6 +528,37 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractOptions) er
 
 		return nil
 	})
+}
+
+// ensureNoSymlinkParent verifies that no parent component of entry inside dir
+// is a symlink, preventing symlink-based escapes from the extraction directory.
+func ensureNoSymlinkParent(root *os.Root, dir string, entry string) error {
+	parts := strings.Split(filepath.ToSlash(entry), "/")
+	if len(parts) <= 1 {
+		return nil
+	}
+	cur := normalize(dir)
+	for _, part := range parts[:len(parts)-1] {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "." {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		st, err := root.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return errors.Errorf("server/filesystem: decompress: archive entry traverses symlink: %q", entry)
+		}
+	}
+	return nil
 }
 
 // ExtractStreamUnsafe .
