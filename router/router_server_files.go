@@ -353,6 +353,7 @@ func postServerPullRemoteFile(c *gin.Context) {
 		UseHeader: data.UseHeader,
 	})
 	if err := s.Filesystem().IsIgnored(dl.Path()); err != nil {
+		dl.Cancel()
 		middleware.CaptureAndAbort(c, err)
 		return
 	}

@@ -27,6 +27,7 @@ func ParseToken(token []byte, data TokenData) error {
 	verifyOptions := jwt.ValidatePayload(
 		data.GetPayload(),
 		jwt.ExpirationTimeValidator(time.Now()),
+		jwt.NotBeforeValidator(time.Now()),
 	)
 
 	if _, err := jwt.Verify(token, config.GetJwtAlgorithm(), &data, verifyOptions); err != nil {
