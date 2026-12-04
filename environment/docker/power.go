@@ -228,14 +228,16 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 
 	doTermination := func(s string) error {
 		e.log().WithField("step", s).WithField("duration", duration).Warn("container stop did not complete in time, terminating process...")
-		return e.Terminate(ctx, "SIGKILL")
+		termCtx, termCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer termCancel()
+		return e.Terminate(termCtx, "SIGKILL")
 	}
 
 	// We pass through the timed context for this stop action so that if one of the
 	// internal docker calls fails to ever finish before we've exhausted the time limit
 	// the resources get cleaned up, and the execution is stopped.
 	if err := e.Stop(tctx); err != nil {
-		if terminate && errors.Is(err, context.DeadlineExceeded) {
+		if terminate && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			return doTermination("stop")
 		}
 		return err

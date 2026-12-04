@@ -138,3 +138,13 @@ func (c *Configuration) SetSuspended(s bool) {
 	defer c.mu.Unlock()
 	c.Suspended = s
 }
+
+// SwapSuspended atomically sets the suspended flag under c.mu and returns its
+// previous value.
+func (c *Configuration) SwapSuspended(s bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev := c.Suspended
+	c.Suspended = s
+	return prev
+}
