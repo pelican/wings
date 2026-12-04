@@ -269,16 +269,26 @@ func (fs *Filesystem) openForArchive(p string, size int64) (iofs.File, error) {
 		_ = f.Close()
 		return nil, &Error{code: ErrCodeNotRegular, resolved: p}
 	}
-	return &limitedFile{File: f, r: io.LimitReader(f, size)}, nil
+	return &limitedFile{file: f, r: io.LimitReader(f, size)}, nil
 }
 
+// limitedFile wraps an *os.File without embedding it so io.Copy cannot bypass
+// the io.LimitReader via (*os.File).WriteTo.
 type limitedFile struct {
-	*os.File
-	r io.Reader
+	file *os.File
+	r    io.Reader
 }
 
 func (f *limitedFile) Read(p []byte) (int, error) {
 	return f.r.Read(p)
+}
+
+func (f *limitedFile) Stat() (os.FileInfo, error) {
+	return f.file.Stat()
+}
+
+func (f *limitedFile) Close() error {
+	return f.file.Close()
 }
 
 // SpaceAvailableForDecompression returns an ErrCodeDiskSpace error when the files
@@ -440,7 +450,11 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractOptions) er
 		if err := checkArchiveEntryName(f.NameInArchive); err != nil {
 			return err
 		}
-		p := filepath.Join(opts.dir, f.NameInArchive)
+		cleanedName := filepath.Clean(f.NameInArchive)
+		if cleanedName != "." && !filepath.IsLocal(cleanedName) {
+			return errors.Errorf("server/filesystem: decompress: archive entry escapes target directory: %q", f.NameInArchive)
+		}
+		p := filepath.Join(opts.dir, cleanedName)
 		if err := fs.IsIgnored(p); err != nil {
 			return nil
 		}

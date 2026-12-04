@@ -415,6 +415,8 @@ func (a *Archive) addToArchive(p, rel string) error {
 		return errors.Wrap(err, "server/filesystem: archive: failed to stat file for copying")
 	} else if !fst.Mode().IsRegular() {
 		return nil
+	} else {
+		header.Size = fst.Size()
 	}
 
 	if err := a.writeHeader(header); err != nil {

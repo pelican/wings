@@ -28,13 +28,14 @@ var _ File = (*quotaFile)(nil)
 type quotaFile struct {
 	*os.File
 
-	fs   *Filesystem
-	mu   sync.Mutex
-	size int64
+	fs     *Filesystem
+	mu     sync.Mutex
+	size   int64
+	append bool
 }
 
-func newQuotaFile(fs *Filesystem, file *os.File, size int64) *quotaFile {
-	return &quotaFile{File: file, fs: fs, size: size}
+func newQuotaFile(fs *Filesystem, file *os.File, size int64, appendMode bool) *quotaFile {
+	return &quotaFile{File: file, fs: fs, size: size, append: appendMode}
 }
 
 func (f *quotaFile) Write(p []byte) (int, error) {
@@ -45,9 +46,15 @@ func (f *quotaFile) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	off, err := f.File.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return 0, err
+	var off int64
+	if f.append {
+		off = f.size
+	} else {
+		var err error
+		off, err = f.File.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	return f.writeAtLocked(p, off, func() (int, error) {

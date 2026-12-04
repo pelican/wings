@@ -210,19 +210,29 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	}
 	// Only truncate the file when the client asks for it, a client resuming an
 	// upload opens the existing file without SSH_FXF_TRUNC and writes the rest.
-	flags := os.O_RDWR | os.O_CREATE
+	// Match O_CREATE/O_EXCL strictly to the authorized action to prevent TOCTOU
+	// permission bypasses between Stat and Touch.
+	flags := os.O_RDWR
+	if permission == PermissionFileCreate {
+		flags |= os.O_CREATE | os.O_EXCL
+	} else if request.Pflags().Excl {
+		flags |= os.O_EXCL
+	}
 	if request.Pflags().Trunc {
 		flags |= os.O_TRUNC
+	}
+	if request.Pflags().Append {
+		flags |= os.O_APPEND
 	}
 	f, err := h.fs.Touch(request.Filepath, flags, 0o644)
 	if err != nil {
 		slot.close()
+		if errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrNotExist) {
+			return nil, sftp.ErrSSHFxPermissionDenied
+		}
 		l.WithField("flags", request.Flags).WithField("error", err).Error("failed to open existing file on system")
 		return nil, sftp.ErrSSHFxFailure
 	}
-	// Chown may or may not have been called in the touch function, so always do
-	// it at this point to avoid the file being improperly owned.
-	_ = h.fs.Chown(request.Filepath)
 	event := server.ActivitySftpWrite
 	if permission == PermissionFileCreate {
 		event = server.ActivitySftpCreate
@@ -274,7 +284,11 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	if request.Method == "Rename" || request.Method == "Rmdir" || request.Method == "Remove" {
 		check = h.fs.IsIgnoredNoFollow
 	}
-	if err := check(request.Filepath); err != nil {
+	sourceCheckPath := request.Filepath
+	if request.Method == "Symlink" && request.Target != "" && !filepath.IsAbs(request.Filepath) {
+		sourceCheckPath = filepath.Join(filepath.Dir(request.Target), request.Filepath)
+	}
+	if err := check(sourceCheckPath); err != nil {
 		return err
 	}
 
@@ -341,7 +355,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			return sftp.ErrSSHFxFailure
 		}
 		h.events.MustLog(server.ActivitySftpRename, FileAction{Entity: request.Filepath, Target: request.Target})
-		break
+		return sftp.ErrSSHFxOk
 	// Handle deletion of a directory. This will properly delete all of the files and
 	// folders within that directory if it is not already empty (unlike a lot of SFTP
 	// clients that must delete each file individually).
@@ -350,7 +364,10 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			return sftp.ErrSSHFxPermissionDenied
 		}
 		p := filepath.Clean(request.Filepath)
-		if err := h.fs.Delete(p); err != nil {
+		if err := h.fs.SafeDeleteRecursively(p); err != nil {
+			if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+				return sftp.ErrSSHFxPermissionDenied
+			}
 			l.WithField("error", err).Error("failed to remove directory")
 			return sftp.ErrSSHFxFailure
 		}
@@ -385,9 +402,12 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		if !h.can(PermissionFileDelete) {
 			return sftp.ErrSSHFxPermissionDenied
 		}
-		if err := h.fs.Delete(request.Filepath); err != nil {
+		if err := h.fs.SafeDeleteRecursively(request.Filepath); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
+			}
+			if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+				return sftp.ErrSSHFxPermissionDenied
 			}
 			l.WithField("error", err).Error("failed to remove a file")
 			return sftp.ErrSSHFxFailure
