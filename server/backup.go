@@ -120,7 +120,7 @@ func (s *Server) Backup(b backup.BackupInterface) error {
 		_ = b.Remove()
 
 		s.Log().WithField("error", notifyError).Info("failed to notify panel of successful backup state")
-		return err
+		return notifyError
 	} else {
 		s.Log().WithField("backup", b.Identifier()).Info("notified panel of successful backup state")
 	}
@@ -148,6 +148,7 @@ func (s *Server) Backup(b backup.BackupInterface) error {
 // If truncate is true the server's files are deleted first, once the server has
 // stopped.
 func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, truncate bool) (err error) {
+	wasSuspended := s.IsSuspended()
 	s.Config().SetSuspended(true)
 	// Send an API call to the Panel once this function is done running so that the
 	// Panel is informed of the restoration status of this backup. Deferred calls run
@@ -162,7 +163,9 @@ func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, t
 	// Local backups will not pass a reader through to this function, so check first
 	// to make sure it is a valid reader before trying to close it.
 	defer func() {
-		s.Config().SetSuspended(false)
+		if !wasSuspended {
+			s.Config().SetSuspended(false)
+		}
 		// The restore request marks the server as restoring before it calls this.
 		s.SetRestoring(false)
 		if reader != nil {

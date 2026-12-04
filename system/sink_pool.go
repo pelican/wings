@@ -2,7 +2,6 @@ package system
 
 import (
 	"sync"
-	"time"
 )
 
 // SinkName represents one of the registered sinks for a server.
@@ -98,24 +97,20 @@ func (p *SinkPool) Destroy() {
 func (p *SinkPool) Push(data []byte) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	var wg sync.WaitGroup
-	wg.Add(len(p.sinks))
+
 	for _, c := range p.sinks {
-		go func(c chan []byte) {
-			defer wg.Done()
+		select {
+		case c <- data:
+		default:
+			// Drop the oldest buffered entry non-blockingly and retry once.
+			select {
+			case <-c:
+			default:
+			}
 			select {
 			case c <- data:
-			case <-time.After(time.Millisecond * 10):
-				// If there is nothing in the channel to read, but we also cannot write
-				// to the channel, just skip over sending data. If we don't do this you'll
-				// end up blocking the application on the channel read below.
-				if len(c) == 0 {
-					break
-				}
-				<-c
-				c <- data
+			default:
 			}
-		}(c)
+		}
 	}
-	wg.Wait()
 }
