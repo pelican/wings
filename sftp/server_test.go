@@ -23,6 +23,13 @@ func startTestServer(t *testing.T, limits connectionLimits) string {
 
 func startTestServerWithAuth(t *testing.T, limits connectionLimits, auth func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error)) string {
 	t.Helper()
+	return startTestServerWithConfig(t, limits, &ssh.ServerConfig{PasswordCallback: auth})
+}
+
+// startTestServerWithConfig adds a host key to conf and serves it on a loopback
+// address, returning that address.
+func startTestServerWithConfig(t *testing.T, limits connectionLimits, conf *ssh.ServerConfig) string {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +38,6 @@ func startTestServerWithAuth(t *testing.T, limits connectionLimits, auth func(ss
 	if err != nil {
 		t.Fatal(err)
 	}
-	conf := &ssh.ServerConfig{PasswordCallback: auth}
 	conf.AddHostKey(signer)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -214,5 +220,54 @@ func TestAuthenticatedConnectionsAreLimitedPerUser(t *testing.T) {
 	t.Cleanup(func() { _ = other.Close() })
 	if closedWithin(other, time.Millisecond*500) {
 		t.Fatal("expected a connection for another user to stay open")
+	}
+}
+
+// The server offers the hybrid post-quantum mlkem768x25519-sha256 key exchange
+// and keeps the classical ones for older clients. Each client below offers a
+// single key exchange, so its connection only gets as far as the login when
+// the server offers that key exchange too.
+func TestServerKeyExchanges(t *testing.T) {
+	for _, kex := range []string{
+		"mlkem768x25519-sha256",
+		"curve25519-sha256",
+		"ecdh-sha2-nistp256",
+		"diffie-hellman-group14-sha256",
+	} {
+		t.Run(kex, func(t *testing.T) {
+			negotiated := make(chan string, 1)
+			addr := startTestServerWithConfig(t, defaultLimits, &ssh.ServerConfig{
+				Config: serverAlgorithms(),
+				// The key exchange is complete by the time the password is
+				// checked, so record it and refuse the login.
+				PasswordCallback: func(conn ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+					if m, ok := conn.(ssh.AlgorithmsConnMetadata); ok {
+						select {
+						case negotiated <- m.Algorithms().KeyExchange:
+						default:
+						}
+					}
+					return nil, errors.New("denied")
+				},
+			})
+			_, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+				Config:          ssh.Config{KeyExchanges: []string{kex}},
+				User:            "user.12345678",
+				Auth:            []ssh.AuthMethod{ssh.Password("password")},
+				HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+				Timeout:         time.Second * 5,
+			})
+			if err == nil {
+				t.Fatal("expected the login to be refused")
+			}
+			select {
+			case got := <-negotiated:
+				if got != kex {
+					t.Fatalf("negotiated %s, expected %s", got, kex)
+				}
+			case <-time.After(time.Second * 5):
+				t.Fatalf("key exchange %s did not complete: %v", kex, err)
+			}
+		})
 	}
 }

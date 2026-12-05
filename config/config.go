@@ -46,7 +46,9 @@ var DefaultTLSConfig = &tls.Config{
 	PreferServerCipherSuites: true,
 	MinVersion:               tls.VersionTLS12,
 	MaxVersion:               tls.VersionTLS13,
-	CurvePreferences:         []tls.CurveID{tls.X25519, tls.CurveP256},
+	// X25519MLKEM768 is the hybrid post-quantum key exchange that current
+	// browsers offer first. The classical curves stay for older clients.
+	CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256},
 }
 
 var (
