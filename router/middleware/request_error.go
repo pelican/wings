@@ -4,6 +4,7 @@ import (
 	"context"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -52,8 +53,8 @@ func (re *RequestError) Abort(c *gin.Context, status int) {
 	reqId := c.Writer.Header().Get("X-Request-Id")
 
 	// Generate the base logger instance, attaching the unique request ID and
-	// the URL that was requested.
-	event := log.WithField("request_id", reqId).WithField("url", c.Request.URL.String())
+	// the URL that was requested (with any signed token query parameter redacted).
+	event := log.WithField("request_id", reqId).WithField("url", redactURL(c.Request.URL))
 	// If there is a server present in the gin.Context stack go ahead and pull it
 	// and attach that server UUID to the logs as well so that we can see what specific
 	// server triggered this error.
@@ -69,10 +70,12 @@ func (re *RequestError) Abort(c *gin.Context, status int) {
 		// canceled" error is generally when a request is terminated before all of the
 		// logic is finished running.
 		if errors.Is(re.err, context.DeadlineExceeded) {
-			re.SetStatus(http.StatusGatewayTimeout)
+			status = http.StatusGatewayTimeout
+			re.SetStatus(status)
 			re.SetMessage("The server could not process this request in time, please try again.")
 		} else if strings.Contains(re.Cause().Error(), "context canceled") {
-			re.SetStatus(http.StatusBadRequest)
+			status = http.StatusBadRequest
+			re.SetStatus(status)
 			re.SetMessage("Request aborted by client.")
 		}
 	}
@@ -102,6 +105,32 @@ func (re *RequestError) Cause() error {
 // Error returns the underlying error message for this request.
 func (re *RequestError) Error() string {
 	return re.err.Error()
+}
+
+// redactURL returns a string representation of u with any sensitive "token"
+// query parameter value replaced by "***". If the query string is malformed
+// and cannot be parsed safely, the entire query string is omitted so a token
+// cannot leak in logs.
+func redactURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.RawQuery == "" {
+		return u.String()
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		clone := *u
+		clone.RawQuery = ""
+		return clone.String()
+	}
+	if !q.Has("token") {
+		return u.String()
+	}
+	clone := *u
+	q.Set("token", "***")
+	clone.RawQuery = q.Encode()
+	return clone.String()
 }
 
 // Looks at the given RequestError and determines if it is a specific filesystem
