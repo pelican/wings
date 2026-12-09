@@ -3,11 +3,11 @@
 package quotas
 
 import (
-	"html/template"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"text/template"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"

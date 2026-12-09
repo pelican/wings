@@ -89,14 +89,12 @@ func AddQuota(serverID int, serverUUID string) (err error) {
 	return errors.New("failed to set a quota")
 }
 
-// SetQuota configures quotas for a specified server
-// When the limit is set to a negative number it is set to 0
-// 0 is treated as unlimited.
+// SetQuota configures quotas for a specified server.
+// 0 is treated as unlimited; negative values are rejected.
 func SetQuota(limit int64, serverUUID string) (err error) {
 	log.WithField("server", serverUUID).Debug("setting quota")
 	if limit < 0 {
-		log.WithField("requested_limit", limit).Error("quota limit cannot be negative, setting to zero")
-		limit = 0
+		return errors.Errorf("quota limit cannot be negative: %d", limit)
 	}
 	if t := fsType.Load(); t == FSEXT4 || t == FSXFS {
 		fsProject, err := getProject(serverUUID)
