@@ -28,12 +28,12 @@ func renameNoReplace(root *os.Root, from, to string) error {
 		}
 		return &os.LinkError{Op: "renameat", Old: from, New: to, Err: err}
 	}
-	fromDir, err := root.Open(path.Dir(from))
+	fromDir, err := openParentDir(root, path.Dir(from))
 	if err != nil {
 		return linkErr(err)
 	}
 	defer fromDir.Close()
-	toDir, err := root.Open(path.Dir(to))
+	toDir, err := openParentDir(root, path.Dir(to))
 	if err != nil {
 		return linkErr(err)
 	}
@@ -53,4 +53,11 @@ func renameNoReplace(root *os.Root, from, to string) error {
 // be given relative to its folder.
 func plainName(name string) bool {
 	return name != "." && name != ".." && name != "/" && name != ""
+}
+
+// openParentDir opens dir inside root only if it is a directory. O_NONBLOCK
+// keeps a named pipe at that path from blocking the open, and O_DIRECTORY
+// then rejects it with ENOTDIR, as root.Rename would.
+func openParentDir(root *os.Root, dir string) (*os.File, error) {
+	return root.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK, 0)
 }
