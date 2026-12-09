@@ -560,7 +560,10 @@ func WriteToDisk(c *Configuration) error {
 	ccopy := *c
 	// If debugging is set with the flag, don't save that to the configuration file,
 	// otherwise you'll always end up in debug mode.
-	if _debugViaFlag {
+	mu.RLock()
+	debugViaFlag := _debugViaFlag
+	mu.RUnlock()
+	if debugViaFlag {
 		ccopy.Debug = false
 	}
 	if c.path == "" {
@@ -570,9 +573,51 @@ func WriteToDisk(c *Configuration) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(c.path, b, 0o600); err != nil {
+	targetPath := c.path
+	if resolved, err := filepath.EvalSymlinks(c.path); err == nil {
+		targetPath = resolved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if st, lerr := os.Lstat(c.path); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+		if linkTarget, rerr := os.Readlink(c.path); rerr == nil {
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(c.path), linkTarget)
+			}
+			targetPath = linkTarget
+		}
+	}
+
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".config-*.yml.tmp")
+	if err != nil {
 		return err
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
@@ -635,20 +680,22 @@ func EnsurePelicanUser() error {
 		return nil
 	}
 
-	command := fmt.Sprintf("useradd --system --no-create-home --shell /usr/sbin/nologin %s", _config.System.Username)
+	username := _config.System.Username
+	var cmd *exec.Cmd
 	// Alpine Linux is the only OS we currently support that doesn't work with the useradd
 	// command, so in those cases we just modify the command a bit to work as expected.
 	if strings.HasPrefix(sysName, "alpine") {
-		command = fmt.Sprintf("adduser -S -D -H -G %[1]s -s /sbin/nologin %[1]s", _config.System.Username)
 		// We have to create the group first on Alpine, so do that here before continuing on
 		// to the user creation process.
-		if _, err := exec.Command("addgroup", "-S", _config.System.Username).Output(); err != nil {
+		if _, err := exec.Command("addgroup", "-S", "--", username).Output(); err != nil {
 			return err
 		}
+		cmd = exec.Command("adduser", "-S", "-D", "-H", "-G", username, "-s", "/sbin/nologin", "--", username)
+	} else {
+		cmd = exec.Command("useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "--", username)
 	}
 
-	split := strings.Split(command, " ")
-	if _, err := exec.Command(split[0], split[1:]...).Output(); err != nil {
+	if _, err := cmd.Output(); err != nil {
 		return err
 	}
 	u, err = user.Lookup(_config.System.Username)
@@ -865,7 +912,7 @@ func ConfigureTimezone() error {
 		}
 	}
 
-	_config.System.Timezone = regexp.MustCompile(`(?i)[^a-z_/]+`).ReplaceAllString(_config.System.Timezone, "")
+	_config.System.Timezone = regexp.MustCompile(`(?i)[^a-z0-9_/+\-]+`).ReplaceAllString(_config.System.Timezone, "")
 	_, err := time.LoadLocation(_config.System.Timezone)
 
 	return errors.WithMessage(err, fmt.Sprintf("the supplied timezone %s is invalid", _config.System.Timezone))
