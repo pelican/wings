@@ -98,22 +98,36 @@ func (p *SinkPool) Destroy() {
 func (p *SinkPool) Push(data []byte) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+
 	var wg sync.WaitGroup
-	wg.Add(len(p.sinks))
 	for _, c := range p.sinks {
+		// Fast path: deliver immediately without spawning a goroutine or timer.
+		select {
+		case c <- data:
+			continue
+		default:
+		}
+
+		// Slow path: wait briefly for unbuffered or temporarily full sinks
+		// (e.g. event bus listeners), then drop the oldest buffered entry
+		// non-blockingly without ever blocking on <-c or c <- data.
+		wg.Add(1)
 		go func(c chan []byte) {
 			defer wg.Done()
+			timer := time.NewTimer(10 * time.Millisecond)
+			defer timer.Stop()
+
 			select {
 			case c <- data:
-			case <-time.After(time.Millisecond * 10):
-				// If there is nothing in the channel to read, but we also cannot write
-				// to the channel, just skip over sending data. If we don't do this you'll
-				// end up blocking the application on the channel read below.
-				if len(c) == 0 {
-					break
+			case <-timer.C:
+				select {
+				case <-c:
+				default:
 				}
-				<-c
-				c <- data
+				select {
+				case c <- data:
+				default:
+				}
 			}
 		}(c)
 	}

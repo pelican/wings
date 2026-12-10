@@ -17,19 +17,19 @@ import (
 )
 
 var (
-	_conce  sync.Once
-	_client *client.Client
+	_conce     sync.Once
+	_client    *client.Client
+	_clientErr error
 )
 
 // Docker returns a docker client to be used throughout the codebase. Once a
 // client has been created it will be returned for all subsequent calls to this
 // function.
 func Docker() (*client.Client, error) {
-	var err error
 	_conce.Do(func() {
-		_client, err = client.New(client.FromEnv)
+		_client, _clientErr = client.New(client.FromEnv)
 	})
-	return _client, errors.Wrap(err, "environment/docker: could not create client")
+	return _client, errors.Wrap(_clientErr, "environment/docker: could not create client")
 }
 
 // ConfigureDocker configures the required network for the docker environment.
