@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pelican/wings/config"
 )
@@ -20,12 +21,22 @@ func TestDirectorySizeSkipSharedExtents(t *testing.T) {
 		t.Skip("WINGS_TEST_REFLINK_DIR not set (needs XFS with reflink or btrfs)")
 	}
 	const mb = 1 << 20
-	src := filepath.Join(base, "base.bin")
-	if err := os.WriteFile(src, bytes.Repeat([]byte{7}, 64*mb), 0o644); err != nil {
+	// Everything lives in a directory of its own that is removed afterwards.
+	dir, err := os.MkdirTemp(base, "walk")
+	if err != nil {
 		t.Fatal(err)
 	}
-	vol, err := os.MkdirTemp(base, "vol")
-	if err != nil {
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	// Two base files outside the server, as a base install would be.
+	src := filepath.Join(dir, "base1.bin")
+	src2 := filepath.Join(dir, "base2.bin")
+	for _, f := range []string{src, src2} {
+		if err := os.WriteFile(f, bytes.Repeat([]byte{7}, 64*mb), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	vol := filepath.Join(dir, "vol")
+	if err := os.Mkdir(vol, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// 64 MB reflinked from the base copy, 8 MB of the server's own, and a second
@@ -37,7 +48,7 @@ func TestDirectorySizeSkipSharedExtents(t *testing.T) {
 		t.Fatal(err)
 	}
 	part := filepath.Join(vol, "part.vpk")
-	if out, err := exec.Command("cp", "--reflink=always", src, part).CombinedOutput(); err != nil {
+	if out, err := exec.Command("cp", "--reflink=always", src2, part).CombinedOutput(); err != nil {
 		t.Fatalf("reflink copy: %v %s", err, out)
 	}
 	f, err := os.OpenFile(part, os.O_WRONLY, 0)
@@ -271,5 +282,75 @@ func TestSharedExtentsQuotaKeyOff(t *testing.T) {
 	}
 	if kept, walked := fs.CachedUsage(), walk(); kept != 4*mb || walked != 4*mb {
 		t.Errorf("after deleting the shared file: kept %d MB, walk %d MB, want 4 MB both", kept/mb, walked/mb)
+	}
+}
+
+// A server that reflinks a file inside its own directory must not get both
+// copies for free: bytes shared inside the server are counted once.
+func TestSharedExtentsInsideOneServer(t *testing.T) {
+	const mb = 1 << 20
+	fs, walk := sharedVolume(t, true, 0)
+	vol := fs.Path()
+	clone := func(from, to string) {
+		t.Helper()
+		if out, err := exec.Command("cp", "--reflink=always", filepath.Join(vol, from), filepath.Join(vol, to)).CombinedOutput(); err != nil {
+			t.Fatalf("reflink copy: %v %s", err, out)
+		}
+	}
+	// own.dat is 4 MB of the server's own. Two reflink copies of it still take 4 MB.
+	clone("own.dat", "own2.dat")
+	clone("own.dat", "own3.dat")
+	if got := walk(); got != 4*mb {
+		t.Errorf("own file with two reflink copies: a walk counts %d MB, want 4 MB", got/mb)
+	}
+	// The filesystem takes a moment to notice that a deleted copy no longer
+	// shares the bytes (XFS frees a removed file in the background).
+	walkUntil := func(want int64) int64 {
+		t.Helper()
+		got := walk()
+		for i := 0; i < 50 && got != want; i++ {
+			time.Sleep(100 * time.Millisecond)
+			got = walk()
+		}
+		return got
+	}
+	// Deleting copies gives nothing back while another copy holds the bytes, and
+	// the kept usage stays equal to a walk.
+	fs.quota.SetUsage(walk())
+	for _, name := range []string{"own.dat", "own2.dat"} {
+		if err := fs.Delete(name); err != nil {
+			t.Fatal(err)
+		}
+		if kept, walked := fs.CachedUsage(), walkUntil(4*mb); kept != 4*mb || walked != 4*mb {
+			t.Errorf("after deleting %s: kept %d MB, walk %d MB, want 4 MB both", name, kept/mb, walked/mb)
+		}
+	}
+	// game.vpk is 16 MB shared with the base copy outside the server: not counted.
+	// A second copy of it inside the server makes those bytes shared inside the
+	// server too, and they are counted once. Which of the two reasons a byte is
+	// shared for cannot be told apart, so this counts on the safe side.
+	clone("game.vpk", "game2.vpk")
+	if got := walkUntil((4 + 16) * mb); got != (4+16)*mb {
+		t.Errorf("base file copied inside the server: a walk counts %d MB, want 20 MB", got/mb)
+	}
+}
+
+func TestSharedMoreThanOnce(t *testing.T) {
+	for _, tc := range []struct {
+		runs []sharedRun
+		want int64
+	}{
+		{nil, 0},
+		{[]sharedRun{{0, 10}}, 0},
+		{[]sharedRun{{0, 10}, {10, 20}}, 0},
+		{[]sharedRun{{0, 10}, {0, 10}}, 10},
+		{[]sharedRun{{0, 10}, {0, 10}, {0, 10}}, 10},
+		{[]sharedRun{{5, 15}, {0, 10}}, 5},
+		{[]sharedRun{{0, 100}, {10, 20}, {30, 40}, {35, 60}}, 40},
+		{[]sharedRun{{0, 10}, {20, 30}, {5, 25}}, 10},
+	} {
+		if got := sharedMoreThanOnce(tc.runs); got != tc.want {
+			t.Errorf("sharedMoreThanOnce(%v) = %d, want %d", tc.runs, got, tc.want)
+		}
 	}
 }

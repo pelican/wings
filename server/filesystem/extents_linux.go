@@ -43,7 +43,10 @@ type fiemapBuf struct {
 // sharedExtentBytes returns how many of the file's first size bytes sit in
 // extents the filesystem flags as shared (FIEMAP_EXTENT_SHARED), e.g. reflinked
 // with another file. Filesystems without shared extents report none.
-func sharedExtentBytes(f *os.File, size int64) (int64, error) {
+//
+// visit, when not nil, is called with the physical start and length of every
+// shared run found.
+func sharedExtentBytes(f *os.File, size int64, visit func(physical, length uint64)) (int64, error) {
 	conn, err := f.SyscallConn()
 	if err != nil {
 		return 0, err
@@ -77,6 +80,9 @@ func sharedExtentBytes(f *os.File, size int64) (int64, error) {
 					}
 					if lo < hi {
 						shared += int64(hi - lo)
+						if visit != nil {
+							visit(e.Physical, hi-lo)
+						}
 					}
 				}
 				if e.Flags&fiemapExtentLast != 0 {

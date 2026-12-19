@@ -247,6 +247,9 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 
 	var size int64
 	var links []uint64
+	// The shared runs left out of size, by where they sit on the disk. See
+	// sharedMoreThanOnce.
+	var runs []sharedRun
 
 	err = fs2.WalkDir(rootDirFS{root}, dir, func(p string, d fs2.DirEntry, err error) error {
 		if err != nil {
@@ -278,10 +281,11 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 			links = append(links, s.Ino)
 		}
 
-		size += fs.chargedSize(root, p, st.Size())
+		size += fs.chargedSizeRuns(root, p, st.Size(), &runs)
 
 		return nil
 	})
+	size += sharedMoreThanOnce(runs)
 
 	return size, errors.WrapIf(err, "server/filesystem: directorysize: failed to walk directory")
 }
@@ -338,6 +342,12 @@ func (fs *Filesystem) addDisk(i int64) int64 {
 // own them alone. If the extent map cannot be read the whole size counts, so a
 // failure can never make a server's usage smaller than upstream's.
 func (fs *Filesystem) chargedSize(root *os.Root, name string, size int64) int64 {
+	return fs.chargedSizeRuns(root, name, size, nil)
+}
+
+// chargedSizeRuns is chargedSize that also adds the shared runs it left out to
+// runs, when runs is not nil.
+func (fs *Filesystem) chargedSizeRuns(root *os.Root, name string, size int64, runs *[]sharedRun) int64 {
 	if !fs.skipSharedExtents || size <= 0 {
 		return size
 	}
@@ -346,7 +356,62 @@ func (fs *Filesystem) chargedSize(root *os.Root, name string, size int64) int64 
 		return size
 	}
 	defer f.Close()
-	return size - fs.sharedBytes(f, size)
+	var visit func(physical, length uint64)
+	var found []sharedRun
+	if runs != nil {
+		visit = func(physical, length uint64) {
+			found = append(found, sharedRun{physical, physical + length})
+		}
+	}
+	shared, err := sharedExtentBytes(f, size, visit)
+	if err != nil || shared <= 0 {
+		return size
+	}
+	if shared > size {
+		shared = size
+	}
+	if runs != nil {
+		*runs = append(*runs, found...)
+	}
+	return size - shared
+}
+
+// sharedRun is a run of shared bytes on the disk: [start, end).
+type sharedRun struct{ start, end uint64 }
+
+// sharedMoreThanOnce returns how many bytes on the disk are covered by more
+// than one of the runs, each such byte once.
+//
+// The filesystem says that a run is shared, not with whom. A run that shows up
+// once in a server is shared with something outside it (the base install it
+// was copied from) and is left out of the server's usage. A run that shows up
+// twice is shared inside the server: a server that copies its own file by
+// reflink would otherwise have neither copy counted. Those bytes are counted
+// once, which is what they take up.
+func sharedMoreThanOnce(runs []sharedRun) int64 {
+	if len(runs) < 2 {
+		return 0
+	}
+	slices.SortFunc(runs, func(a, b sharedRun) int {
+		switch {
+		case a.start < b.start:
+			return -1
+		case a.start > b.start:
+			return 1
+		}
+		return 0
+	})
+	var total, seenEnd, countedEnd uint64
+	for _, r := range runs {
+		// [r.start, min(r.end, seenEnd)) is also covered by an earlier run.
+		hi := min(r.end, seenEnd)
+		if lo := max(r.start, countedEnd); hi > lo {
+			total += hi - lo
+		}
+		countedEnd = max(countedEnd, hi)
+		seenEnd = max(seenEnd, r.end)
+	}
+	return int64(total)
 }
 
 // sharedBytes is the part of an open file's first size bytes that does not
@@ -357,7 +422,7 @@ func (fs *Filesystem) sharedBytes(f *os.File, size int64) int64 {
 	if !fs.skipSharedExtents || size <= 0 {
 		return 0
 	}
-	shared, err := sharedExtentBytes(f, size)
+	shared, err := sharedExtentBytes(f, size, nil)
 	if err != nil || shared <= 0 {
 		return 0
 	}
