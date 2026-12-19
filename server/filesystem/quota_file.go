@@ -31,11 +31,6 @@ type quotaFile struct {
 	fs   *Filesystem
 	mu   sync.Mutex
 	size int64
-	// overShared is set when the file had bytes in shared extents when it was
-	// opened, with system.skip_shared_extents on. Those bytes are not counted
-	// against the disk limit (see Filesystem.chargedSize) until a write makes the
-	// filesystem copy them, so writes to this file go through writeOverShared.
-	overShared bool
 	// appends is set for a file opened with O_APPEND: its writes land at the end
 	// of the file whatever the offset says.
 	appends bool
@@ -83,10 +78,8 @@ func (f *quotaFile) WriteString(s string) (int, error) {
 }
 
 func (f *quotaFile) writeAtLocked(p []byte, off int64, write func() (int, error)) (int, error) {
-	if f.overShared {
-		if n, done, err := f.writeOverShared(p, off, write); done {
-			return n, err
-		}
+	if f.fs.skipSharedExtents {
+		return f.writeCounted(p, off, write)
 	}
 	previousSize := f.size
 	end, ok := quotaWriteEnd(off, len(p))
@@ -121,117 +114,159 @@ func (f *quotaFile) writeAtLocked(p []byte, off int64, write func() (int, error)
 	return n, err
 }
 
-// writeOverShared does a write that lands on shared bytes of the file. Those
-// bytes are not counted against the disk limit; the write makes the filesystem
-// copy them, block by block, and the copies are the server's own. They are
-// reserved here together with the growth of the file, so a write that does not
-// fit changes nothing. done is false when the write touches no shared bytes,
-// and the caller then does an ordinary write.
+// writeCounted is the write path with system.skip_shared_extents on. It counts
+// what the write adds to the usage walk's number for the file: the growth of
+// the file, and the shared bytes in the blocks the write lands on. Shared
+// bytes are not counted against the disk limit (see Filesystem.chargedSizeRuns);
+// writing over them makes the filesystem copy them, block by block, and the
+// copies are the server's own. Both are reserved before the write, so one that
+// does not fit changes nothing, and settled against what was written.
 //
-// The usage lock is held from reading the shared bytes until the write is done,
-// so a usage walk sees the file either before all of it or after all of it.
-func (f *quotaFile) writeOverShared(p []byte, off int64, write func() (int, error)) (n int, done bool, err error) {
+// Nothing about the file is remembered between calls. Its size and its shared
+// bytes are read from the file each time, so another handle on the same file,
+// or a reflink made after this one was opened, cannot leave this one with an
+// old view. The usage lock is held from that read until the write is done: a
+// usage walk, and every other write through Wings, sees this write whole or
+// not at all.
+func (f *quotaFile) writeCounted(p []byte, off int64, write func() (int, error)) (int, error) {
+	f.fs.mu.Lock()
+	defer f.fs.mu.Unlock()
+
+	st, err := f.File.Stat()
+	if err != nil {
+		return 0, err
+	}
+	live := st.Size()
 	start := off
 	if f.appends {
-		st, err := f.File.Stat()
-		if err != nil {
-			return 0, false, nil
-		}
-		start = st.Size()
+		start = live
 	}
-	bs := blockSize(f.File)
-	// The filesystem copies whole blocks, and only blocks that already exist
-	// can be shared. A write that starts past the end of the file also changes
-	// the block the file ended in: the rest of it is filled with zeros.
-	lo := min(start, f.size)
-	lo -= lo % bs
-	if lo >= f.size {
-		return 0, false, nil
-	}
-	blockEnd := func(n int) int64 {
-		hi, ok := quotaWriteEnd(start, n)
-		if !ok {
-			return f.size
-		}
-		if r := hi % bs; r != 0 && hi <= math.MaxInt64-(bs-r) {
-			hi += bs - r
-		}
-		return min(hi, f.size)
-	}
-
-	f.fs.mu.Lock()
-	defer f.fs.mu.Unlock()
-
-	// Blocks written a moment ago, through any handle, read as shared until
-	// they are on the disk. Put them there first, so they are not counted twice.
-	_ = flushRange(f.File, lo, blockEnd(len(p))-lo)
-	type run struct{ lo, hi int64 }
-	var runs []run
-	var onDisk []sharedRun
-	shared, ferr := sharedExtentBytes(f.File, lo, blockEnd(len(p)), false, func(logical, physical, length uint64) {
-		runs = append(runs, run{int64(logical), int64(logical + length)})
-		onDisk = append(onDisk, sharedRun{physical, physical + length})
-	})
-	if ferr != nil || shared <= 0 {
-		return 0, false, nil
-	}
-	f.fs.expireIfInside(onDisk)
-
-	previousSize := f.size
-	end, ok := quotaWriteEnd(off, len(p))
+	end, ok := quotaWriteEnd(start, len(p))
 	if !ok {
-		return 0, true, newFilesystemError(ErrCodeDiskSpace, nil)
+		return 0, newFilesystemError(ErrCodeDiskSpace, nil)
 	}
-	growth := max(end-previousSize, 0)
-	if err := f.fs.HasSpaceFor(shared + growth); err != nil {
-		return 0, true, err
-	}
-	f.fs.quota.Add(shared + growth)
-
-	n, err = write()
-
-	// Count what was really written: the shared bytes in the blocks it reached,
-	// and the growth it made.
-	var copied int64
-	if n > 0 {
-		reached := blockEnd(n)
-		for _, r := range runs {
-			if hi := min(r.hi, reached); hi > r.lo {
-				copied += hi - r.lo
-			}
+	growth := max(end-live, 0)
+	over := f.sharedUnder(start, len(p), live)
+	if reserve := over.bytes + growth; reserve > 0 {
+		if err := f.fs.HasSpaceFor(reserve); err != nil {
+			return 0, err
 		}
+		f.fs.quota.Add(reserve)
 	}
-	var grown int64
+
+	n, err := write()
+
+	var copied, grown int64
 	if n > 0 {
-		if writtenEnd, _ := quotaWriteEnd(off, n); writtenEnd > previousSize {
-			grown = writtenEnd - previousSize
-			f.size = writtenEnd
-		}
+		copied = over.upTo(blockEnd(start, n, over.bs, live))
+		writtenEnd, _ := quotaWriteEnd(start, n)
+		grown = max(writtenEnd-live, 0)
+		f.size = max(live, writtenEnd)
+	} else {
+		f.size = live
 	}
-	f.fs.quota.Add((copied + grown) - (shared + growth))
-	return n, true, err
+	f.fs.quota.Add((copied + grown) - (over.bytes + growth))
+	if copied > 0 {
+		f.fs.expireIfInside(over.onDisk)
+	}
+	return n, err
 }
 
-// truncateOverShared is Truncate for a file with shared bytes. What the file
-// counts for is read before and after, so cutting shared bytes off gives
-// nothing back. A new or old end inside a block makes the filesystem zero the
-// rest of that block, which copies it if it is shared: those bytes are
-// reserved together with any growth before the truncate, so one that does not
-// fit changes nothing, and the reservation is then settled against what the
-// file really counts for.
-func (f *quotaFile) truncateOverShared(size int64) error {
+// sharedSpan is the shared bytes found under a write: how many, where in the
+// file, and where on the disk.
+type sharedSpan struct {
+	bytes  int64
+	bs     int64
+	inFile []sharedRun
+	onDisk []sharedRun
+}
+
+// upTo returns how many of the shared bytes sit before end in the file.
+func (s sharedSpan) upTo(end int64) int64 {
+	var n int64
+	for _, r := range s.inFile {
+		if hi := min(int64(r.end), end); hi > int64(r.start) {
+			n += hi - int64(r.start)
+		}
+	}
+	return n
+}
+
+// blockEnd returns the end of the last block that a write of n bytes at start
+// changes, no further than the size the file has.
+func blockEnd(start int64, n int, bs, live int64) int64 {
+	hi, ok := quotaWriteEnd(start, n)
+	if !ok {
+		return live
+	}
+	if r := hi % bs; r != 0 && hi <= math.MaxInt64-(bs-r) {
+		hi += bs - r
+	}
+	return min(hi, live)
+}
+
+// sharedUnder reads the shared bytes in the blocks that a write of n bytes at
+// start changes, in a file of live bytes. The filesystem copies whole blocks,
+// and only blocks that already exist can be shared. A write that starts past
+// the end of the file also changes the block the file ended in: the rest of
+// that block is filled with zeros.
+func (f *quotaFile) sharedUnder(start int64, n int, live int64) sharedSpan {
+	s := sharedSpan{bs: blockSize(f.File)}
+	lo := min(start, live)
+	lo -= lo % s.bs
+	hi := blockEnd(start, n, s.bs, live)
+	if lo >= hi {
+		return s
+	}
+	read := func(sync bool) bool {
+		s.inFile, s.onDisk = s.inFile[:0], s.onDisk[:0]
+		shared, err := sharedExtentBytes(f.File, lo, hi, sync, func(logical, physical, length uint64) {
+			s.inFile = append(s.inFile, sharedRun{logical, logical + length})
+			s.onDisk = append(s.onDisk, sharedRun{physical, physical + length})
+		})
+		if err != nil || shared <= 0 {
+			// Nothing shared, or the extent map cannot be read, in which case
+			// the usage walk counts the whole file and nothing is left to add.
+			s.bytes, s.inFile, s.onDisk = 0, nil, nil
+			return false
+		}
+		s.bytes = shared
+		return true
+	}
+	// Blocks written a moment ago, through any handle, still read as shared
+	// until they are on the disk. Only when the blocks look shared is the file
+	// written back and read again, so that they are not counted twice.
+	if read(false) {
+		read(true)
+	}
+	return s
+}
+
+// truncateCounted is Truncate with system.skip_shared_extents on. What the
+// usage walk counts for the file is read before and after, at the size the
+// file has now, under the usage lock, so cutting shared bytes off gives nothing
+// back and an old view of the file through another handle cannot be settled
+// twice. A new or old end inside a block makes the filesystem zero the rest of
+// that block, which copies it if it is shared: the shared bytes that the file
+// keeps in that block are reserved together with any growth before the
+// truncate, so one that does not fit changes nothing.
+func (f *quotaFile) truncateCounted(size int64) error {
 	f.fs.mu.Lock()
 	defer f.fs.mu.Unlock()
 
-	before := f.size - f.fs.sharedBytes(f.File, f.size)
-	growth := max(size-f.size, 0)
+	st, err := f.File.Stat()
+	if err != nil {
+		return err
+	}
+	live := st.Size()
+	shared, runs := f.fs.sharedOf(f.File, live)
+	before := live - shared
+	growth := max(size-live, 0)
 	var edgeShared int64
-	if edge := min(size, f.size); edge > 0 {
-		bs := blockSize(f.File)
-		if edge%bs != 0 {
-			lo := edge - edge%bs
-			hi := min(lo+bs, f.size)
-			edgeShared, _ = sharedExtentBytes(f.File, lo, hi, false, nil)
+	if edge := min(size, live); shared > 0 && edge > 0 && size != live {
+		if bs := blockSize(f.File); edge%bs != 0 {
+			// The file was written back for the read above, so this needs no sync.
+			edgeShared, _ = sharedExtentBytes(f.File, edge-edge%bs, edge, false, nil)
 			edgeShared = max(edgeShared, 0)
 		}
 	}
@@ -246,9 +281,15 @@ func (f *quotaFile) truncateOverShared(size int64) error {
 		f.fs.quota.Add(-reserved)
 		return err
 	}
-	after := size - f.fs.sharedBytes(f.File, size)
+	after := size
+	if shared > 0 {
+		// Truncating cannot make bytes shared, so a file without any has none now.
+		s, _ := f.fs.sharedOf(f.File, size)
+		after = size - s
+	}
 	f.fs.quota.Add((after - before) - reserved)
 	f.size = size
+	f.fs.expireIfInside(runs)
 	return nil
 }
 
@@ -274,8 +315,8 @@ func (f *quotaFile) Truncate(size int64) error {
 	if size < 0 {
 		return f.File.Truncate(size)
 	}
-	if f.overShared {
-		return f.truncateOverShared(size)
+	if f.fs.skipSharedExtents {
+		return f.truncateCounted(size)
 	}
 	growth := size - f.size
 	if growth > 0 {
@@ -303,7 +344,13 @@ func (f *quotaFile) Close() error {
 	st, statErr := f.File.Stat()
 	closeErr := f.File.Close()
 	if statErr == nil {
-		f.fs.adjustDisk(st.Size() - f.size)
+		// With system.skip_shared_extents on, every write and truncate through
+		// this handle was counted when it was made, at the size the file had
+		// then. A size that differs now was changed by someone else, who
+		// counted it, and is not this handle's to settle.
+		if !f.fs.skipSharedExtents {
+			f.fs.adjustDisk(st.Size() - f.size)
+		}
 		// Keep the size in line with what is now counted against the quota, so a
 		// caller that removes the file can release exactly that much.
 		f.size = st.Size()

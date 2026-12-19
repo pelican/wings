@@ -16,6 +16,27 @@ import (
 	"github.com/pelican/wings/config"
 )
 
+// needPlainShared skips the test when a reflink copy on the test volume does
+// not read as plain shared extents. That is so where the filesystem compresses
+// the data (btrfs with compression on): such extents are counted in full (see
+// leftOut), so there is nothing left out to test.
+func needPlainShared(t *testing.T, reflinked string) {
+	t.Helper()
+	exec.Command("sync", "-f", reflinked).Run()
+	f, err := os.Open(reflinked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shared, err := sharedExtentBytes(f, 0, st.Size(), true, nil); err != nil || shared == 0 {
+		t.Skipf("a reflink copy on this volume has no plain shared extents (compressed?): %d bytes, err %v", shared, err)
+	}
+}
+
 // TestDirectorySizeSkipSharedExtents needs a reflink-capable filesystem: set
 // WINGS_TEST_REFLINK_DIR to a directory on XFS (mkfs.xfs -m reflink=1) or btrfs.
 func TestDirectorySizeSkipSharedExtents(t *testing.T) {
@@ -47,6 +68,7 @@ func TestDirectorySizeSkipSharedExtents(t *testing.T) {
 	if out, err := exec.Command("cp", "--reflink=always", src, filepath.Join(vol, "game.vpk")).CombinedOutput(); err != nil {
 		t.Fatalf("reflink copy: %v %s", err, out)
 	}
+	needPlainShared(t, filepath.Join(vol, "game.vpk"))
 	if err := os.WriteFile(filepath.Join(vol, "own.dat"), bytes.Repeat([]byte{1}, 8*mb), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +143,7 @@ func sharedVolume(t *testing.T, skip bool, limit int64) (*Filesystem, func() int
 	if out, err := exec.Command("cp", "--reflink=always", src, filepath.Join(vol, "game.vpk")).CombinedOutput(); err != nil {
 		t.Fatalf("reflink copy: %v %s", err, out)
 	}
+	needPlainShared(t, filepath.Join(vol, "game.vpk"))
 	if err := os.WriteFile(filepath.Join(vol, "own.dat"), bytes.Repeat([]byte{1}, 4<<20), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -230,6 +253,17 @@ func TestSharedExtentsQuotaMatchesWalk(t *testing.T) {
 	}
 }
 
+// volumeBlockSize is the block size of the filesystem the test volume is on.
+func volumeBlockSize(t *testing.T, fs *Filesystem) int64 {
+	t.Helper()
+	f, err := os.Open(fs.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	return blockSize(f)
+}
+
 // Writing into the shared part of a file makes the filesystem copy the blocks
 // written, and those are the server's own. Exactly they are counted, whichever
 // handle writes them and however often, and a write that cannot fit that way
@@ -237,7 +271,7 @@ func TestSharedExtentsQuotaMatchesWalk(t *testing.T) {
 func TestSharedExtentsQuotaOverwriteInPlace(t *testing.T) {
 	const mb = 1 << 20
 	fs, walk := sharedVolume(t, true, 0)
-	bs := int64(4096)
+	bs := volumeBlockSize(t, fs)
 	check := func(what string, want int64) {
 		t.Helper()
 		kept, walked := fs.CachedUsage(), walk()
@@ -269,7 +303,7 @@ func TestSharedExtentsQuotaOverwriteInPlace(t *testing.T) {
 	check("the same bytes again", 5*mb)
 	write(b, mb, 2*mb)
 	check("the same bytes through a second handle", 5*mb)
-	write(b, 100, 8*mb+1000)
+	write(b, 100, 8*mb+bs/4)
 	check("100 bytes inside one block", 5*mb+bs)
 	write(a, 10, 9*mb+bs-5)
 	check("10 bytes across two blocks", 5*mb+3*bs)
@@ -278,15 +312,16 @@ func TestSharedExtentsQuotaOverwriteInPlace(t *testing.T) {
 	}
 	write(a, mb, 12*mb)
 	check("1 MB more after a usage walk with the file open", 6*mb+3*bs)
-	if err := a.Close(); err != nil {
-		t.Fatal(err)
-	}
 	write(b, mb, 15*mb+mb/2)
 	check("1 MB across the end of the file", 7*mb+3*bs)
-	if err := b.Close(); err != nil {
-		t.Fatal(err)
+	write(a, mb, 16*mb)
+	check("1 MB through the other handle, which last saw the file at 16 MB", 7*mb+mb/2+3*bs)
+	for _, f := range []File{a, b} {
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	check("after closing", 7*mb+3*bs)
+	check("after closing both", 7*mb+mb/2+3*bs)
 
 	// 4 MB used and 4.5 MB allowed: 1 MB into shared bytes does not fit.
 	fs, _ = sharedVolume(t, true, 4*mb+mb/2)
@@ -480,6 +515,199 @@ func TestSharedExtentsQuotaTruncateInsideBlock(t *testing.T) {
 	if kept, walked := fs.CachedUsage(), walk(); kept != walked {
 		t.Errorf("after cutting and growing inside blocks: kept %d bytes, a walk counts %d", kept, walked)
 	}
+
+	// Cutting a shared file down to its first byte needs room for that byte, not
+	// for the block it is in.
+	fs, walk = sharedVolume(t, true, 4*mb+100)
+	f, err = fs.Touch("game.vpk", os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(1); err != nil {
+		t.Errorf("cut to 1 byte with room for 100: %v", err)
+	}
+	// Cutting to the size the file already has changes nothing and needs no room.
+	if err := f.Truncate(1); err != nil {
+		t.Errorf("cut to the size it has: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// XFS copies the block for the new end at once and counts the byte; btrfs
+	// leaves it shared until it is written.
+	if kept, walked := fs.CachedUsage(), walk(); kept != walked || walked < 4*mb || walked > 4*mb+1 {
+		t.Errorf("after the cut to 1 byte: kept %d bytes, a walk %d, want the same, 4 MB or 4 MB + 1", kept, walked)
+	}
+}
+
+// A handle that was opened before the file changed through another handle
+// counts from the file as it is, not as it was when the handle was opened.
+func TestSharedExtentsQuotaOldHandle(t *testing.T) {
+	const mb = 1 << 20
+	same := func(t *testing.T, fs *Filesystem, walk func() int64, what string, want int64) {
+		t.Helper()
+		kept, walked := fs.CachedUsage(), walk()
+		if walked != want {
+			t.Errorf("%s: a walk counts %d bytes, want %d", what, walked, want)
+		}
+		if kept != walked {
+			t.Errorf("%s: usage kept = %d bytes, a walk counts %d", what, kept, walked)
+		}
+	}
+	open := func(t *testing.T, fs *Filesystem, name string, flag int) File {
+		t.Helper()
+		f, err := fs.Touch(name, flag, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+
+	t.Run("emptied through another handle", func(t *testing.T) {
+		fs, walk := sharedVolume(t, true, 0)
+		a := open(t, fs, "game.vpk", os.O_WRONLY)
+		b := open(t, fs, "game.vpk", os.O_WRONLY|os.O_TRUNC)
+		same(t, fs, walk, "after the other handle emptied it", 4*mb)
+		if err := a.Truncate(0); err != nil {
+			t.Fatal(err)
+		}
+		same(t, fs, walk, "after cutting the empty file through the old handle", 4*mb)
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		same(t, fs, walk, "after closing the old handle", 4*mb)
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
+		same(t, fs, walk, "after closing both", 4*mb)
+	})
+	t.Run("an own file emptied through another handle", func(t *testing.T) {
+		fs, walk := sharedVolume(t, true, 0)
+		a := open(t, fs, "own.dat", os.O_WRONLY)
+		b := open(t, fs, "own.dat", os.O_WRONLY|os.O_TRUNC)
+		same(t, fs, walk, "after the other handle emptied it", 0)
+		for _, f := range []File{a, b} {
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		same(t, fs, walk, "after closing both", 0)
+	})
+	t.Run("cut twice to the same size", func(t *testing.T) {
+		fs, walk := sharedVolume(t, true, 0)
+		a := open(t, fs, "game.vpk", os.O_WRONLY)
+		b := open(t, fs, "game.vpk", os.O_WRONLY)
+		// 1 MB of the file's own, so that a wrong refund would show.
+		if _, err := a.WriteAt(bytes.Repeat([]byte{3}, mb), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Truncate(8 * mb); err != nil {
+			t.Fatal(err)
+		}
+		same(t, fs, walk, "after the first cut", 5*mb)
+		if err := b.Truncate(8 * mb); err != nil {
+			t.Fatal(err)
+		}
+		same(t, fs, walk, "after the same cut through the other handle", 5*mb)
+		for _, f := range []File{a, b} {
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		same(t, fs, walk, "after closing both", 5*mb)
+	})
+	t.Run("shared after it was opened", func(t *testing.T) {
+		fs, walk := sharedVolume(t, true, 0)
+		a := open(t, fs, "own.dat", os.O_WRONLY)
+		// Something outside the server takes a reflink copy of the file, and a
+		// usage walk then leaves its bytes out.
+		outside := filepath.Join(filepath.Dir(fs.Path()), "copy.bin")
+		if out, err := exec.Command("cp", "--reflink=always", filepath.Join(fs.Path(), "own.dat"), outside).CombinedOutput(); err != nil {
+			t.Fatalf("reflink copy: %v %s", err, out)
+		}
+		exec.Command("sync", "-f", fs.Path()).Run()
+		if _, err := fs.recalculateDiskUsage(true); err != nil {
+			t.Fatal(err)
+		}
+		same(t, fs, walk, "after the walk", 0)
+		if _, err := a.WriteAt(bytes.Repeat([]byte{4}, mb), mb); err != nil {
+			t.Fatal(err)
+		}
+		same(t, fs, walk, "after 1 MB through the handle opened before", mb)
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		same(t, fs, walk, "after closing", mb)
+	})
+}
+
+// An append is counted where it lands, at the end of the file, before it is
+// written: one that does not fit is refused then, not found out at Close.
+func TestSharedExtentsQuotaAppend(t *testing.T) {
+	fs, walk := sharedVolume(t, true, 0)
+	bs := volumeBlockSize(t, fs)
+	cut, err := fs.Touch("game.vpk", os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// End the shared file one byte into a block: that byte is its own now.
+	if err := cut.Truncate(2*bs + 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := cut.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"game.vpk", "own.dat"} {
+		f, err := fs.Touch(name, os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := fs.CachedUsage()
+		fs.SetDiskLimit(before + 5000)
+		if _, err := f.Write(bytes.Repeat([]byte{8}, 6000)); !IsErrorCode(err, ErrCodeDiskSpace) {
+			t.Errorf("%s: append of 6000 bytes with room for 5000: err = %v, want a disk space error", name, err)
+		}
+		if got := fs.CachedUsage(); got != before {
+			t.Errorf("%s: usage after the refused append = %d bytes, want %d", name, got, before)
+		}
+		for i := 0; i < 2; i++ {
+			if _, err := f.Write(bytes.Repeat([]byte{8}, 100)); err != nil {
+				t.Fatalf("%s: append of 100 bytes: %v", name, err)
+			}
+		}
+		// Counted before the handle is closed. The block the file ended in may
+		// have been copied by the append too, where the filesystem had left it
+		// shared.
+		if kept, walked := fs.CachedUsage(), walk(); kept != walked || kept < before+200 || kept > before+200+bs {
+			t.Errorf("%s: after two appends of 100 bytes: kept %d bytes, a walk %d, want the same, %d plus at most a block", name, kept, walked, before+200)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if kept, walked := fs.CachedUsage(), walk(); kept != walked {
+			t.Errorf("%s: after closing: kept %d bytes, a walk counts %d", name, kept, walked)
+		}
+	}
+}
+
+// A shared extent that is encoded (compressed) is counted like one that is not
+// shared: where it sits on the disk says nothing about its length there.
+func TestLeftOut(t *testing.T) {
+	for _, c := range []struct {
+		flags uint32
+		want  bool
+	}{
+		{0, false},
+		{fiemapExtentLast, false},
+		{fiemapExtentShare, true},
+		{fiemapExtentShare | fiemapExtentLast, true},
+		{fiemapExtentShare | fiemapExtentEncoded, false},
+		{fiemapExtentEncoded, false},
+	} {
+		if got := leftOut(c.flags); got != c.want {
+			t.Errorf("leftOut(%#x) = %v, want %v", c.flags, got, c.want)
+		}
+	}
 }
 
 // Bytes shared between a server's own files are counted once by the walk. What
@@ -629,6 +857,7 @@ func TestSharedExtentsQuotaRandom(t *testing.T) {
 	}
 	restore("a.vpk")
 	restore("b.vpk")
+	needPlainShared(t, filepath.Join(vol, "a.vpk"))
 
 	seed := time.Now().UnixNano()
 	if v := os.Getenv("WINGS_TEST_SEED"); v != "" {
@@ -648,10 +877,95 @@ func TestSharedExtentsQuotaRandom(t *testing.T) {
 	if testing.Short() {
 		steps = 60
 	}
+	// Handles that stay open over many steps, while the files change under them
+	// through other handles and other calls.
+	type held struct {
+		name    string
+		f       File
+		appends bool
+	}
+	var pool []held
+	closeAll := func(name string) {
+		t.Helper()
+		kept := pool[:0]
+		for _, h := range pool {
+			if h.name != name {
+				kept = append(kept, h)
+				continue
+			}
+			if err := h.f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pool = kept
+	}
+	t.Cleanup(func() {
+		for _, h := range pool {
+			h.f.Close()
+		}
+	})
 	for i := 0; i < steps; i++ {
 		n := names[rng.Intn(len(names))]
 		var what string
-		switch op := rng.Intn(9); op {
+		switch op := rng.Intn(14); op {
+		case 9: // open a handle and keep it
+			if len(pool) >= 5 {
+				h := pool[0]
+				pool = pool[1:]
+				what = "close the oldest kept handle, on " + h.name
+				if err := h.f.Close(); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+			h := held{name: n, appends: rng.Intn(3) == 0}
+			flag := os.O_RDWR | os.O_CREATE
+			if h.appends {
+				flag = os.O_WRONLY | os.O_CREATE | os.O_APPEND
+			}
+			what = fmt.Sprintf("open and keep a handle on %s (append %v)", n, h.appends)
+			var err error
+			if h.f, err = fs.Touch(n, flag, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			pool = append(pool, h)
+		case 10, 11, 12: // write or cut through a kept handle
+			if len(pool) == 0 {
+				what = "nothing kept"
+				break
+			}
+			h := pool[rng.Intn(len(pool))]
+			l := 1 + rng.Intn(150<<10)
+			switch {
+			case h.appends:
+				what = fmt.Sprintf("append %d to %s through a kept handle", l, h.name)
+				if _, err := h.f.Write(data(l)); err != nil {
+					t.Fatalf("step %d %s: %v", i, what, err)
+				}
+			case op == 12:
+				to := rng.Int63n(size(h.name) + 100<<10)
+				what = fmt.Sprintf("truncate %s from %d to %d through a kept handle", h.name, size(h.name), to)
+				if err := h.f.Truncate(to); err != nil {
+					t.Fatalf("step %d %s: %v", i, what, err)
+				}
+			default:
+				off := rng.Int63n(size(h.name) + 8192)
+				what = fmt.Sprintf("write %d at %d to %s (%d bytes) through a kept handle", l, off, h.name, size(h.name))
+				if _, err := h.f.WriteAt(data(l), off); err != nil {
+					t.Fatalf("step %d %s: %v", i, what, err)
+				}
+			}
+		case 13: // close a kept handle
+			if len(pool) == 0 {
+				what = "nothing kept"
+				break
+			}
+			k := rng.Intn(len(pool))
+			what = "close a kept handle on " + pool[k].name
+			if err := pool[k].f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			pool = append(pool[:k], pool[k+1:]...)
 		case 0, 1, 2: // write somewhere in or just past the file, through one or two handles
 			handles := 1 + rng.Intn(2)
 			var fl []File
@@ -667,13 +981,6 @@ func TestSharedExtentsQuotaRandom(t *testing.T) {
 				off, l := rng.Int63n(size(n)+8192), 1+rng.Intn(200<<10)
 				if rng.Intn(3) == 0 {
 					off -= off % 4096
-				}
-				if handles > 1 {
-					// Two handles growing one file is not what is tested here.
-					if off >= size(n) {
-						continue
-					}
-					l = int(min(int64(l), size(n)-off))
 				}
 				what += fmt.Sprintf(" write %d at %d;", l, off)
 				if _, err := fl[rng.Intn(handles)].WriteAt(data(l), off); err != nil {
@@ -741,6 +1048,8 @@ func TestSharedExtentsQuotaRandom(t *testing.T) {
 			}
 		case 7: // delete
 			what = "delete " + n
+			// A write to a file that is gone from the tree is not what is tested here.
+			closeAll(n)
 			if err := fs.Delete(n); err != nil {
 				t.Fatal(err)
 			}
@@ -752,6 +1061,7 @@ func TestSharedExtentsQuotaRandom(t *testing.T) {
 				}
 			} else {
 				what = "fresh reflink copy of " + n
+				closeAll(n)
 				restore(n)
 			}
 		}

@@ -11,11 +11,14 @@ import (
 
 // FS_IOC_FIEMAP and its structures, from linux/fiemap.h and linux/fs.h.
 const (
-	fiemapIoctl       = 0xC020660B // _IOWR('f', 11, struct fiemap)
-	fiemapFlagSync    = 0x00000001
-	fiemapExtentLast  = 0x00000001
-	fiemapExtentShare = 0x00002000
-	fiemapBatch       = 64
+	fiemapIoctl    = 0xC020660B // _IOWR('f', 11, struct fiemap)
+	fiemapFlagSync = 0x00000001
+	// An encoded extent (compressed, on btrfs) reports where its compressed
+	// data starts but how long it is when read, so it is not a run on the disk.
+	fiemapExtentEncoded = 0x00000008
+	fiemapExtentLast    = 0x00000001
+	fiemapExtentShare   = 0x00002000
+	fiemapBatch         = 64
 )
 
 type fiemapHeader struct {
@@ -88,7 +91,7 @@ func sharedExtentBytes(f *os.File, start, end int64, sync bool, visit func(logic
 			prev := pos
 			for i := 0; i < n; i++ {
 				e := b.extents[i]
-				if e.Flags&fiemapExtentShare != 0 {
+				if leftOut(e.Flags) {
 					lo, hi := max(e.Logical, from), min(e.Logical+e.Length, to)
 					if lo < hi {
 						shared += int64(hi - lo)
@@ -113,23 +116,13 @@ func sharedExtentBytes(f *os.File, start, end int64, sync bool, visit func(logic
 	return shared, ioErr
 }
 
-// flushRange writes the file's bytes in [off, off+n) back to the disk and waits
-// for that, so that sharedExtentBytes sees them as they are now. It costs
-// nothing when that part of the file has no unwritten changes.
-func flushRange(f *os.File, off, n int64) error {
-	conn, err := f.SyscallConn()
-	if err != nil {
-		return err
-	}
-	var ioErr error
-	err = conn.Control(func(fd uintptr) {
-		ioErr = unix.SyncFileRange(int(fd), off, n,
-			unix.SYNC_FILE_RANGE_WAIT_BEFORE|unix.SYNC_FILE_RANGE_WRITE|unix.SYNC_FILE_RANGE_WAIT_AFTER)
-	})
-	if err != nil {
-		return err
-	}
-	return ioErr
+// leftOut reports whether an extent with these flags is left out of a
+// server's usage: it is shared, and it is a plain run on the disk. A shared
+// extent that is encoded (compressed) is counted in full like an extent that
+// is not shared, because where it sits on the disk cannot be compared with
+// other runs, which is what tells a copy inside the server from the base.
+func leftOut(flags uint32) bool {
+	return flags&fiemapExtentShare != 0 && flags&fiemapExtentEncoded == 0
 }
 
 // blockSize is the size of the blocks the file's filesystem shares and copies

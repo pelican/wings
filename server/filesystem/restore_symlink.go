@@ -62,8 +62,9 @@ func (fs *Filesystem) RestoreSymlink(name, target string) error {
 	}
 	// What replacing the file gives back, read while the file is still there.
 	var freed int64
+	var freedRuns []sharedRun
 	if previous != nil {
-		freed = fs.freedByFile(root, name, previous)
+		freed, freedRuns = fs.freedByFileRuns(root, name, previous)
 	}
 
 	// Create the link under a temporary name in the same directory, so that the
@@ -96,6 +97,7 @@ func (fs *Filesystem) RestoreSymlink(name, target string) error {
 	// The replaced regular file no longer counts towards the disk usage.
 	if previous != nil {
 		fs.addDisk(-freed)
+		fs.expireAfter(freedRuns, false)
 	}
 	return nil
 }

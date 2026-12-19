@@ -248,29 +248,49 @@ func (fs *Filesystem) Touch(p string, flag int, mode os.FileMode) (File, error) 
 		return nil, errors.Wrap(err, "server/filesystem: touch: failed to stat file handle")
 	}
 	currentSize := st.Size()
-	// Bytes of the file that are not counted against the limit (shared extents,
-	// see chargedSize). Read before the file changes.
-	var shared int64
-	var sharedAt []sharedRun
-	if fs.skipSharedExtents && currentSize > 0 {
-		shared, sharedAt = fs.sharedRuns(f, currentSize)
-	}
 
 	if flag&os.O_TRUNC != 0 && currentSize > 0 {
-		fs.expireIfInside(sharedAt)
-		if err := f.Truncate(0); err != nil {
-			_ = f.Close()
-			return nil, errors.Wrap(err, "server/filesystem: touch: failed to truncate file")
+		if fs.skipSharedExtents {
+			if err := fs.emptyCounted(f); err != nil {
+				_ = f.Close()
+				return nil, errors.Wrap(err, "server/filesystem: touch: failed to truncate file")
+			}
+		} else {
+			if err := f.Truncate(0); err != nil {
+				_ = f.Close()
+				return nil, errors.Wrap(err, "server/filesystem: touch: failed to truncate file")
+			}
+			// Truncating changes the file in place, which frees its space even when it
+			// has other hard links.
+			fs.addDisk(-currentSize)
 		}
-		// Truncating changes the file in place, which frees its space even when it
-		// has other hard links. Only what was counted is given back.
-		fs.addDisk(-(currentSize - shared))
-		currentSize, shared = 0, 0
+		currentSize = 0
 	}
 	qf := newQuotaFile(fs, f, currentSize)
-	qf.overShared = shared > 0
 	qf.appends = flag&os.O_APPEND != 0
 	return qf, nil
+}
+
+// emptyCounted empties an open file and gives back what the usage walk
+// counts for it, which with system.skip_shared_extents on leaves out its shared
+// bytes. The file is measured, emptied and settled under the usage lock, at the
+// size it has then, so that neither a usage walk nor another handle on the file
+// comes in between.
+func (fs *Filesystem) emptyCounted(f *os.File) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	shared, runs := fs.sharedOf(f, st.Size())
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	fs.quota.Add(-(st.Size() - shared))
+	fs.expireIfInside(runs)
+	return nil
 }
 
 // touch opens the given file, creating it and any parent directories that are
@@ -452,8 +472,9 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode os.FileMo
 	// The file is truncated in place, which frees its space even when it has
 	// other hard links.
 	c = st.Size()
-	// Only what was counted for the old content is given back (see chargedSize).
-	freed := c - fs.sharedBytes(f, c)
+	// Only what was counted for the old content is given back (see chargedSizeRuns).
+	oldShared, oldRuns := fs.sharedOf(f, c)
+	freed := c - oldShared
 
 	// Reserve the space before writing, so that concurrent writes cannot all use
 	// the space that is left.
@@ -483,6 +504,7 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode os.FileMo
 			}
 			return errors.Wrap(err, "server/filesystem: write: failed to truncate file")
 		}
+		fs.expireAfter(oldRuns, false)
 	}
 
 	if newSize == 0 {
@@ -624,7 +646,9 @@ func (fs *Filesystem) renameOver(tmp, target string) error {
 		if ost, err := old.Stat(); err == nil {
 			if s, ok := ost.Sys().(*syscall.Stat_t); ok && s.Nlink == 0 {
 				// The handle is still open, so its extents can still be read.
-				fs.adjustDisk(-(ost.Size() - fs.sharedBytes(old, ost.Size())))
+				shared, runs := fs.sharedOf(old, ost.Size())
+				fs.adjustDisk(-(ost.Size() - shared))
+				fs.expireAfter(runs, false)
 			}
 		}
 	}
@@ -1105,15 +1129,16 @@ func (fs *Filesystem) Delete(p string) error {
 	}
 
 	var size int64
-	// recount is set when the directory holds bytes shared between its own
-	// files: what removing them gives back depends on copies elsewhere in the
-	// server, so they stay counted and the next lookup walks again.
-	var recount bool
+	// The shared runs of what is removed. Bytes shared between the files of a
+	// removed directory stay counted: what removing them gives back depends on
+	// copies elsewhere in the server, so the usage is counted again afterwards.
+	var runs []sharedRun
 	if st.IsDir() {
-		size, recount, _ = fs.freedByDirectoryShared(p)
+		size, runs, _ = fs.freedByDirectoryShared(p)
 	} else {
-		size = fs.freedByFile(root, p, st)
+		size, runs = fs.freedByFileRuns(root, p, st)
 	}
+	recount := st.IsDir() && sharedMoreThanOnce(runs) > 0
 
 	if err := root.RemoveAll(p); err != nil {
 		// Part of the tree may have been removed before the error. Stop counting
@@ -1129,15 +1154,11 @@ func (fs *Filesystem) Delete(p string) error {
 		if remaining < size {
 			fs.addDisk(remaining - size)
 		}
-		if recount {
-			fs.expireUsage()
-		}
+		fs.expireAfter(runs, recount)
 		return errors.Wrap(err, "server/filesystem: delete: failed to remove path")
 	}
 	fs.addDisk(-size)
-	if recount {
-		fs.expireUsage()
-	}
+	fs.expireAfter(runs, recount)
 
 	return nil
 }

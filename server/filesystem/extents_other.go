@@ -9,6 +9,4 @@ func sharedExtentBytes(_ *os.File, _, _ int64, _ bool, _ func(logical, physical,
 	return 0, nil
 }
 
-func flushRange(_ *os.File, _, _ int64) error { return nil }
-
 func blockSize(_ *os.File) int64 { return 4096 }

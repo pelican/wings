@@ -183,15 +183,16 @@ func (fs *Filesystem) freedByDirectory(dir string) (int64, error) {
 	return size, err
 }
 
-// freedByDirectoryShared is freedByDirectory that also reports whether the
-// directory holds bytes that are shared between its own files (see
-// sharedMoreThanOnce). What removing those gives back depends on whether
-// another copy stays elsewhere in the server, which the directory cannot tell:
-// they are not part of the size, and the caller has to count the usage again.
-func (fs *Filesystem) freedByDirectoryShared(dir string) (int64, bool, error) {
+// freedByDirectoryShared is freedByDirectory that also returns the shared runs
+// of the files in the directory. Bytes shared between those files (see
+// sharedMoreThanOnce) are not part of the size: what removing them gives back
+// depends on whether another copy stays elsewhere in the server, which the
+// directory cannot tell, so the caller has the usage counted again once the
+// directory is gone (expireAfter).
+func (fs *Filesystem) freedByDirectoryShared(dir string) (int64, []sharedRun, error) {
 	root, err := fs.openRoot()
 	if err != nil {
-		return 0, false, err
+		return 0, nil, err
 	}
 	dir = normalize(dir)
 
@@ -240,8 +241,7 @@ func (fs *Filesystem) freedByDirectoryShared(dir string) (int64, bool, error) {
 		}
 	}
 
-	fs.expireIfInside(runs)
-	return size, sharedMoreThanOnce(runs) > 0, errors.WrapIf(err, "server/filesystem: failed to walk directory")
+	return size, runs, errors.WrapIf(err, "server/filesystem: failed to walk directory")
 }
 
 // DirectorySize determines the directory size of a given location. Returns the size
@@ -356,18 +356,13 @@ func (fs *Filesystem) addDisk(i int64) int64 {
 	return fs.quota.Add(i)
 }
 
-// chargedSize is the part of a regular file's size that counts against the
-// server's disk limit. Normally that is the whole size. With
+// chargedSizeRuns is the part of a regular file's size that counts against
+// the server's disk limit. Normally that is the whole size. With
 // system.skip_shared_extents on, bytes in extents the filesystem reports as
 // shared with another file (reflinks) are left out, since the server does not
-// own them alone. If the extent map cannot be read the whole size counts, so a
-// failure can never make a server's usage smaller than upstream's.
-func (fs *Filesystem) chargedSize(root *os.Root, name string, size int64) int64 {
-	return fs.chargedSizeRuns(root, name, size, nil)
-}
-
-// chargedSizeRuns is chargedSize that also adds the shared runs it left out to
-// runs, when runs is not nil.
+// own them alone, and the runs left out are added to runs when it is not nil.
+// If the extent map cannot be read the whole size counts, so a failure can
+// never make a server's usage smaller than upstream's.
 func (fs *Filesystem) chargedSizeRuns(root *os.Root, name string, size int64, runs *[]sharedRun) int64 {
 	if !fs.skipSharedExtents || size <= 0 {
 		return size
@@ -380,8 +375,6 @@ func (fs *Filesystem) chargedSizeRuns(root *os.Root, name string, size int64, ru
 	shared, found := fs.sharedRuns(f, size)
 	if runs != nil {
 		*runs = append(*runs, found...)
-	} else {
-		fs.expireIfInside(found)
 	}
 	return size - shared
 }
@@ -400,7 +393,8 @@ func (fs *Filesystem) sharedRuns(f *os.File, size int64) (int64, []sharedRun) {
 	return min(shared, size), found
 }
 
-// sharedRun is a run of shared bytes on the disk: [start, end).
+// sharedRun is a run of shared bytes, [start, end): where it sits on the disk,
+// or, for sharedSpan.inFile, where it sits in the file.
 type sharedRun struct{ start, end uint64 }
 
 // sharedMoreThanOnce returns how many bytes on the disk are covered by more
@@ -457,15 +451,19 @@ func runLength(runs []sharedRun) int64 {
 	return int64(total)
 }
 
-// expireIfInside is called with the shared runs of files that Wings is about
-// to change or remove. Between usage walks such a change is counted from the
-// file alone: copying shared bytes adds them, removing them gives nothing back.
-// That is exact for bytes shared with something outside the server. For bytes
-// shared between the server's own files it can count too much, never too
-// little, because what really changes depends on the other copies. When the
-// last walk found any of the runs shared inside the server, the stored usage is
-// marked as out of date, so the next lookup walks again instead of waiting for
-// the check interval.
+// expireIfInside is called with the shared runs of files that Wings has just
+// changed or removed, with the usage lock held. Between usage walks such a
+// change is counted from the file alone: copying shared bytes adds them,
+// removing them gives nothing back. That is exact for bytes shared with
+// something outside the server. For bytes shared between the server's own
+// files it can count too much, never too little, because what really changes
+// depends on the other copies. When the last walk found any of the runs shared
+// inside the server, the stored usage is marked as out of date, so the next
+// lookup walks again instead of waiting for the check interval.
+//
+// The lock matters: a walk that was running while the change was made may have
+// counted the files as they were, and it marks the usage as fresh when it ends.
+// With the lock held that walk has ended, so the mark made here stays.
 func (fs *Filesystem) expireIfInside(runs []sharedRun) {
 	in := fs.inside.Load()
 	if in == nil || len(*in) == 0 {
@@ -485,6 +483,22 @@ func (fs *Filesystem) expireIfInside(runs []sharedRun) {
 	}
 }
 
+// expireAfter is expireIfInside for callers that do not hold the usage lock:
+// it takes it. With always set the usage is marked as out of date whatever the
+// last walk found.
+func (fs *Filesystem) expireAfter(runs []sharedRun, always bool) {
+	if !fs.skipSharedExtents || (len(runs) == 0 && !always) {
+		return
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if always {
+		fs.expireUsage()
+		return
+	}
+	fs.expireIfInside(runs)
+}
+
 // recountDelay is how long expireUsage leaves the stored usage in place. A
 // filesystem frees a removed file in the background, and until it has, the
 // other copies of its data still read as shared: a walk that runs at once would
@@ -500,26 +514,32 @@ func (fs *Filesystem) expireUsage() {
 	}
 }
 
-// sharedBytes is the part of an open file's first size bytes that does not
-// count against the disk limit: with system.skip_shared_extents on, the bytes
-// in extents the filesystem reports as shared. It is zero with the key off and
-// whenever the extent map cannot be read.
-func (fs *Filesystem) sharedBytes(f *os.File, size int64) int64 {
+// sharedOf is the part of an open file's first size bytes that does not count
+// against the disk limit: with system.skip_shared_extents on, the bytes in
+// extents the filesystem reports as shared, and where they sit on the disk. It
+// is zero with the key off and whenever the extent map cannot be read.
+func (fs *Filesystem) sharedOf(f *os.File, size int64) (int64, []sharedRun) {
 	if !fs.skipSharedExtents || size <= 0 {
-		return 0
+		return 0, nil
 	}
-	shared, runs := fs.sharedRuns(f, size)
-	fs.expireIfInside(runs)
-	return shared
+	return fs.sharedRuns(f, size)
 }
 
 // freedByFile is freedBy for a path: the bytes that removing the file gives
 // back to the disk limit, which is what the usage walk counts for it. It has to
 // be asked before the file is removed.
 func (fs *Filesystem) freedByFile(root *os.Root, name string, st os.FileInfo) int64 {
+	size, _ := fs.freedByFileRuns(root, name, st)
+	return size
+}
+
+// freedByFileRuns is freedByFile that also returns the file's shared runs, for
+// expireAfter once the file is gone.
+func (fs *Filesystem) freedByFileRuns(root *os.Root, name string, st os.FileInfo) (int64, []sharedRun) {
 	size := freedBy(st)
 	if size <= 0 {
-		return size
+		return size, nil
 	}
-	return fs.chargedSize(root, name, size)
+	var runs []sharedRun
+	return fs.chargedSizeRuns(root, name, size, &runs), runs
 }
