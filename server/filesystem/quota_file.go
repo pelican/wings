@@ -214,26 +214,40 @@ func (f *quotaFile) writeOverShared(p []byte, off int64, write func() (int, erro
 
 // truncateOverShared is Truncate for a file with shared bytes. What the file
 // counts for is read before and after, so cutting shared bytes off gives
-// nothing back, and a block the filesystem had to copy for the new end is
-// counted.
+// nothing back. A new or old end inside a block makes the filesystem zero the
+// rest of that block, which copies it if it is shared: those bytes are
+// reserved together with any growth before the truncate, so one that does not
+// fit changes nothing, and the reservation is then settled against what the
+// file really counts for.
 func (f *quotaFile) truncateOverShared(size int64) error {
 	f.fs.mu.Lock()
 	defer f.fs.mu.Unlock()
 
 	before := f.size - f.fs.sharedBytes(f.File, f.size)
 	growth := max(size-f.size, 0)
-	if growth > 0 {
-		if err := f.fs.HasSpaceFor(growth); err != nil {
+	var edgeShared int64
+	if edge := min(size, f.size); edge > 0 {
+		bs := blockSize(f.File)
+		if edge%bs != 0 {
+			lo := edge - edge%bs
+			hi := min(lo+bs, f.size)
+			edgeShared, _ = sharedExtentBytes(f.File, lo, hi, false, nil)
+			edgeShared = max(edgeShared, 0)
+		}
+	}
+	reserved := growth + edgeShared
+	if reserved > 0 {
+		if err := f.fs.HasSpaceFor(reserved); err != nil {
 			return err
 		}
-		f.fs.quota.Add(growth)
+		f.fs.quota.Add(reserved)
 	}
 	if err := f.File.Truncate(size); err != nil {
-		f.fs.quota.Add(-growth)
+		f.fs.quota.Add(-reserved)
 		return err
 	}
 	after := size - f.fs.sharedBytes(f.File, size)
-	f.fs.quota.Add((after - before) - growth)
+	f.fs.quota.Add((after - before) - reserved)
 	f.size = size
 	return nil
 }

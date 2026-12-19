@@ -434,6 +434,54 @@ func TestSharedMoreThanOnce(t *testing.T) {
 	}
 }
 
+// Cutting a shared file to an end inside a block makes the filesystem copy
+// that block. With the limit reached, that is refused and changes nothing;
+// with room, the block is counted, and the kept usage equals a walk.
+func TestSharedExtentsQuotaTruncateInsideBlock(t *testing.T) {
+	const mb = 1 << 20
+	fs, walk := sharedVolume(t, true, 4*mb)
+	f, err := fs.Touch("game.vpk", os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(8*mb + 100); !IsErrorCode(err, ErrCodeDiskSpace) {
+		t.Errorf("cut to 8 MB + 100 with the limit reached: err = %v, want a disk space error", err)
+	}
+	if st, _ := f.Stat(); st.Size() != 16*mb {
+		t.Errorf("file size after the refused cut = %d, want 16 MB", st.Size())
+	}
+	if got := fs.CachedUsage(); got != 4*mb {
+		t.Errorf("usage after the refused cut = %d bytes, want 4 MB", got)
+	}
+	if err := f.Truncate(8 * mb); err != nil {
+		t.Errorf("cut to 8 MB, on a block edge: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if kept, walked := fs.CachedUsage(), walk(); kept != walked || walked != 4*mb {
+		t.Errorf("after the cut on a block edge: kept %d bytes, a walk %d, want 4 MB both", kept, walked)
+	}
+
+	fs, walk = sharedVolume(t, true, 0)
+	f, err = fs.Touch("game.vpk", os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(8*mb + 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(8*mb + 5000); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if kept, walked := fs.CachedUsage(), walk(); kept != walked {
+		t.Errorf("after cutting and growing inside blocks: kept %d bytes, a walk counts %d", kept, walked)
+	}
+}
+
 // Bytes shared between a server's own files are counted once by the walk. What
 // a change to one copy does to that depends on the other copies, so between
 // walks it is counted on the safe side, and the stored usage is marked as out
