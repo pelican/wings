@@ -30,9 +30,9 @@ type Filesystem struct {
 	lookupInProgress  *system.AtomicBool
 	diskCheckInterval time.Duration
 	skipSharedExtents bool
-	// usageGen goes up each time a usage walk sets the usage, so an open file
-	// knows that its own reading of its shared bytes is out of date.
-	usageGen atomic.Uint64
+	// inside is where on the disk the last usage walk found bytes shared between
+	// the server's own files. See expireIfInside.
+	inside   atomic.Pointer[[]sharedRun]
 	denylist *ignore.GitIgnore
 
 	// hasDenylist is false when the egg has no denylist, so that checks against it
@@ -250,9 +250,14 @@ func (fs *Filesystem) Touch(p string, flag int, mode os.FileMode) (File, error) 
 	currentSize := st.Size()
 	// Bytes of the file that are not counted against the limit (shared extents,
 	// see chargedSize). Read before the file changes.
-	shared := fs.sharedBytes(f, currentSize)
+	var shared int64
+	var sharedAt []sharedRun
+	if fs.skipSharedExtents && currentSize > 0 {
+		shared, sharedAt = fs.sharedRuns(f, currentSize)
+	}
 
 	if flag&os.O_TRUNC != 0 && currentSize > 0 {
+		fs.expireIfInside(sharedAt)
 		if err := f.Truncate(0); err != nil {
 			_ = f.Close()
 			return nil, errors.Wrap(err, "server/filesystem: touch: failed to truncate file")
@@ -263,7 +268,7 @@ func (fs *Filesystem) Touch(p string, flag int, mode os.FileMode) (File, error) 
 		currentSize, shared = 0, 0
 	}
 	qf := newQuotaFile(fs, f, currentSize)
-	qf.shared = shared
+	qf.overShared = shared > 0
 	qf.appends = flag&os.O_APPEND != 0
 	return qf, nil
 }
@@ -1100,8 +1105,12 @@ func (fs *Filesystem) Delete(p string) error {
 	}
 
 	var size int64
+	// recount is set when the directory holds bytes shared between its own
+	// files: what removing them gives back depends on copies elsewhere in the
+	// server, so they stay counted and the next lookup walks again.
+	var recount bool
 	if st.IsDir() {
-		size, _ = fs.freedByDirectory(p)
+		size, recount, _ = fs.freedByDirectoryShared(p)
 	} else {
 		size = fs.freedByFile(root, p, st)
 	}
@@ -1120,9 +1129,15 @@ func (fs *Filesystem) Delete(p string) error {
 		if remaining < size {
 			fs.addDisk(remaining - size)
 		}
+		if recount {
+			fs.expireUsage()
+		}
 		return errors.Wrap(err, "server/filesystem: delete: failed to remove path")
 	}
 	fs.addDisk(-size)
+	if recount {
+		fs.expireUsage()
+	}
 
 	return nil
 }

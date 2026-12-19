@@ -157,7 +157,7 @@ func (fs *Filesystem) recalculateDiskUsage(force bool) (int64, error) {
 	// will have effectively no impact), or there is nothing in the cache, in which case we need to
 	// grab the size of their data directory. This is a taxing operation, so we want to store it in
 	// the cache once we've gotten it.
-	size, err := fs.DirectorySize(".")
+	size, inside, err := fs.directorySize(".")
 
 	// Always record the lookup, even if there is an error, so that a temporary
 	// error does not cause an endless loop of determining the disk size.
@@ -170,7 +170,7 @@ func (fs *Filesystem) recalculateDiskUsage(force bool) (int64, error) {
 		return fs.quota.Usage(), err
 	}
 	fs.quota.SetUsage(size)
-	fs.usageGen.Add(1)
+	fs.inside.Store(&inside)
 
 	return size, err
 }
@@ -179,9 +179,19 @@ func (fs *Filesystem) recalculateDiskUsage(force bool) (int64, error) {
 // file is only counted once all of its hard links are inside the directory,
 // since otherwise it keeps using its space.
 func (fs *Filesystem) freedByDirectory(dir string) (int64, error) {
+	size, _, err := fs.freedByDirectoryShared(dir)
+	return size, err
+}
+
+// freedByDirectoryShared is freedByDirectory that also reports whether the
+// directory holds bytes that are shared between its own files (see
+// sharedMoreThanOnce). What removing those gives back depends on whether
+// another copy stays elsewhere in the server, which the directory cannot tell:
+// they are not part of the size, and the caller has to count the usage again.
+func (fs *Filesystem) freedByDirectoryShared(dir string) (int64, bool, error) {
 	root, err := fs.openRoot()
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	dir = normalize(dir)
 
@@ -191,6 +201,7 @@ func (fs *Filesystem) freedByDirectory(dir string) (int64, error) {
 		seen  uint64
 	}
 	var size int64
+	var runs []sharedRun
 	linked := make(map[uint64]*inode)
 
 	err = fs2.WalkDir(rootDirFS{root}, dir, func(p string, d fs2.DirEntry, err error) error {
@@ -212,12 +223,12 @@ func (fs *Filesystem) freedByDirectory(dir string) (int64, error) {
 		}
 		s, ok := st.Sys().(*syscall.Stat_t)
 		if !ok || s.Nlink <= 1 {
-			size += fs.chargedSize(root, p, st.Size())
+			size += fs.chargedSizeRuns(root, p, st.Size(), &runs)
 			return nil
 		}
 		in, ok := linked[s.Ino]
 		if !ok {
-			in = &inode{size: fs.chargedSize(root, p, st.Size()), links: uint64(s.Nlink)}
+			in = &inode{size: fs.chargedSizeRuns(root, p, st.Size(), &runs), links: uint64(s.Nlink)}
 			linked[s.Ino] = in
 		}
 		in.seen++
@@ -229,7 +240,8 @@ func (fs *Filesystem) freedByDirectory(dir string) (int64, error) {
 		}
 	}
 
-	return size, errors.WrapIf(err, "server/filesystem: failed to walk directory")
+	fs.expireIfInside(runs)
+	return size, sharedMoreThanOnce(runs) > 0, errors.WrapIf(err, "server/filesystem: failed to walk directory")
 }
 
 // DirectorySize determines the directory size of a given location. Returns the size
@@ -240,9 +252,16 @@ func (fs *Filesystem) freedByDirectory(dir string) (int64, error) {
 // measured nor anything inside it can resolve to a location outside the server's
 // data directory. Symlinks are never followed.
 func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
+	size, _, err := fs.directorySize(dir)
+	return size, err
+}
+
+// directorySize is DirectorySize that also returns where on the disk the bytes
+// sit that are shared between files of the directory (see sharedMoreThanOnce).
+func (fs *Filesystem) directorySize(dir string) (int64, []sharedRun, error) {
 	root, err := fs.openRoot()
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	dir = normalize(dir)
 
@@ -286,9 +305,10 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 
 		return nil
 	})
-	size += sharedMoreThanOnce(runs)
+	inside := moreThanOnce(runs)
+	size += runLength(inside)
 
-	return size, errors.WrapIf(err, "server/filesystem: directorysize: failed to walk directory")
+	return size, inside, errors.WrapIf(err, "server/filesystem: directorysize: failed to walk directory")
 }
 
 // Helper function to determine if a server has space available for a file of a given size.
@@ -357,24 +377,27 @@ func (fs *Filesystem) chargedSizeRuns(root *os.Root, name string, size int64, ru
 		return size
 	}
 	defer f.Close()
-	var visit func(physical, length uint64)
-	var found []sharedRun
-	if runs != nil {
-		visit = func(physical, length uint64) {
-			found = append(found, sharedRun{physical, physical + length})
-		}
-	}
-	shared, err := sharedExtentBytes(f, size, visit)
-	if err != nil || shared <= 0 {
-		return size
-	}
-	if shared > size {
-		shared = size
-	}
+	shared, found := fs.sharedRuns(f, size)
 	if runs != nil {
 		*runs = append(*runs, found...)
+	} else {
+		fs.expireIfInside(found)
 	}
 	return size - shared
+}
+
+// sharedRuns reads the shared bytes among an open file's first size bytes, as
+// they are on the disk now, and where they sit on the disk. It reports none
+// when the extent map cannot be read.
+func (fs *Filesystem) sharedRuns(f *os.File, size int64) (int64, []sharedRun) {
+	var found []sharedRun
+	shared, err := sharedExtentBytes(f, 0, size, true, func(_, physical, length uint64) {
+		found = append(found, sharedRun{physical, physical + length})
+	})
+	if err != nil || shared <= 0 {
+		return 0, nil
+	}
+	return min(shared, size), found
 }
 
 // sharedRun is a run of shared bytes on the disk: [start, end).
@@ -390,8 +413,14 @@ type sharedRun struct{ start, end uint64 }
 // reflink would otherwise have neither copy counted. Those bytes are counted
 // once, which is what they take up.
 func sharedMoreThanOnce(runs []sharedRun) int64 {
+	return runLength(moreThanOnce(runs))
+}
+
+// moreThanOnce returns the parts of the disk covered by more than one of the
+// runs, in order and without overlap.
+func moreThanOnce(runs []sharedRun) []sharedRun {
 	if len(runs) < 2 {
-		return 0
+		return nil
 	}
 	slices.SortFunc(runs, func(a, b sharedRun) int {
 		switch {
@@ -402,17 +431,73 @@ func sharedMoreThanOnce(runs []sharedRun) int64 {
 		}
 		return 0
 	})
-	var total, seenEnd, countedEnd uint64
+	var out []sharedRun
+	var seenEnd, countedEnd uint64
 	for _, r := range runs {
 		// [r.start, min(r.end, seenEnd)) is also covered by an earlier run.
 		hi := min(r.end, seenEnd)
 		if lo := max(r.start, countedEnd); hi > lo {
-			total += hi - lo
+			if n := len(out); n > 0 && out[n-1].end == lo {
+				out[n-1].end = hi
+			} else {
+				out = append(out, sharedRun{lo, hi})
+			}
 		}
 		countedEnd = max(countedEnd, hi)
 		seenEnd = max(seenEnd, r.end)
 	}
+	return out
+}
+
+func runLength(runs []sharedRun) int64 {
+	var total uint64
+	for _, r := range runs {
+		total += r.end - r.start
+	}
 	return int64(total)
+}
+
+// expireIfInside is called with the shared runs of files that Wings is about
+// to change or remove. Between usage walks such a change is counted from the
+// file alone: copying shared bytes adds them, removing them gives nothing back.
+// That is exact for bytes shared with something outside the server. For bytes
+// shared between the server's own files it can count too much, never too
+// little, because what really changes depends on the other copies. When the
+// last walk found any of the runs shared inside the server, the stored usage is
+// marked as out of date, so the next lookup walks again instead of waiting for
+// the check interval.
+func (fs *Filesystem) expireIfInside(runs []sharedRun) {
+	in := fs.inside.Load()
+	if in == nil || len(*in) == 0 {
+		return
+	}
+	for _, r := range runs {
+		i, _ := slices.BinarySearchFunc(*in, r.start, func(e sharedRun, start uint64) int {
+			if e.end <= start {
+				return -1
+			}
+			return 1
+		})
+		if i < len(*in) && (*in)[i].start < r.end {
+			fs.expireUsage()
+			return
+		}
+	}
+}
+
+// recountDelay is how long expireUsage leaves the stored usage in place. A
+// filesystem frees a removed file in the background, and until it has, the
+// other copies of its data still read as shared: a walk that runs at once would
+// leave them out.
+var recountDelay = 5 * time.Second
+
+// expireUsage marks the stored usage as out of date: the first lookup after
+// recountDelay walks again, instead of waiting for the check interval.
+func (fs *Filesystem) expireUsage() {
+	t := time.Now().Add(recountDelay - time.Second*fs.diskCheckInterval)
+	if fs.lastLookupTime.Get().After(t) {
+		fs.lastLookupTime.Set(t)
+	}
 }
 
 // sharedBytes is the part of an open file's first size bytes that does not
@@ -423,13 +508,8 @@ func (fs *Filesystem) sharedBytes(f *os.File, size int64) int64 {
 	if !fs.skipSharedExtents || size <= 0 {
 		return 0
 	}
-	shared, err := sharedExtentBytes(f, size, nil)
-	if err != nil || shared <= 0 {
-		return 0
-	}
-	if shared > size {
-		return size
-	}
+	shared, runs := fs.sharedRuns(f, size)
+	fs.expireIfInside(runs)
 	return shared
 }
 
