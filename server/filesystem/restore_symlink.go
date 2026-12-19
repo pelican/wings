@@ -60,6 +60,11 @@ func (fs *Filesystem) RestoreSymlink(name, target string) error {
 	default:
 		return errors.Wrap(err, "server/filesystem: restore symlink: failed to stat path")
 	}
+	// What replacing the file gives back, read while the file is still there.
+	var freed int64
+	if previous != nil {
+		freed = fs.freedByFile(root, name, previous)
+	}
 
 	// Create the link under a temporary name in the same directory, so that the
 	// rename is atomic and never leaves name missing.
@@ -90,7 +95,7 @@ func (fs *Filesystem) RestoreSymlink(name, target string) error {
 
 	// The replaced regular file no longer counts towards the disk usage.
 	if previous != nil {
-		fs.addDisk(-freedBy(previous))
+		fs.addDisk(-freed)
 	}
 	return nil
 }

@@ -31,6 +31,13 @@ type quotaFile struct {
 	fs   *Filesystem
 	mu   sync.Mutex
 	size int64
+	// shared is the part of size that is not counted against the disk limit:
+	// bytes in shared extents with system.skip_shared_extents on (see
+	// Filesystem.chargedSize). It is zero otherwise.
+	shared int64
+	// appends is set for a file opened with O_APPEND: its writes land at the end
+	// whatever the offset says, so they never touch the shared bytes.
+	appends bool
 }
 
 func newQuotaFile(fs *Filesystem, file *os.File, size int64) *quotaFile {
@@ -79,6 +86,17 @@ func (f *quotaFile) writeAtLocked(p []byte, off int64, write func() (int, error)
 	end, ok := quotaWriteEnd(off, len(p))
 	if !ok {
 		return 0, newFilesystemError(ErrCodeDiskSpace, nil)
+	}
+	// Writing over shared bytes makes the filesystem copy them, so they become
+	// the server's own. Which of them a write touches is not tracked: count them
+	// all before the first write into the existing part of the file. That can
+	// only count too much, and the next usage walk puts the real number back.
+	// A write at or past the end leaves them shared (bar the file's last block).
+	if f.shared > 0 && off < previousSize && !f.appends {
+		if err := f.fs.reserveDisk(f.shared); err != nil {
+			return 0, err
+		}
+		f.shared = 0
 	}
 	if growth := end - previousSize; growth > 0 {
 		if err := f.fs.reserveDisk(growth); err != nil {
@@ -143,7 +161,17 @@ func (f *quotaFile) Truncate(size int64) error {
 		return err
 	}
 	if growth < 0 {
-		f.fs.adjustDisk(growth)
+		// Give back what was counted for the part that is gone: the shrink less
+		// the shared bytes that went with it.
+		shared := f.shared
+		if shared > 0 {
+			shared = f.fs.sharedBytes(f.File, size)
+			if shared > f.shared {
+				shared = f.shared
+			}
+		}
+		f.fs.adjustDisk(growth + (f.shared - shared))
+		f.shared = shared
 	}
 	f.size = size
 	return nil

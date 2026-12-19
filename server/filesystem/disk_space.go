@@ -346,12 +346,34 @@ func (fs *Filesystem) chargedSize(root *os.Root, name string, size int64) int64 
 		return size
 	}
 	defer f.Close()
-	shared, err := sharedExtentBytes(f, size)
-	if err != nil || shared <= 0 {
-		return size
-	}
-	if shared >= size {
+	return size - fs.sharedBytes(f, size)
+}
+
+// sharedBytes is the part of an open file's first size bytes that does not
+// count against the disk limit: with system.skip_shared_extents on, the bytes
+// in extents the filesystem reports as shared. It is zero with the key off and
+// whenever the extent map cannot be read.
+func (fs *Filesystem) sharedBytes(f *os.File, size int64) int64 {
+	if !fs.skipSharedExtents || size <= 0 {
 		return 0
 	}
-	return size - shared
+	shared, err := sharedExtentBytes(f, size)
+	if err != nil || shared <= 0 {
+		return 0
+	}
+	if shared > size {
+		return size
+	}
+	return shared
+}
+
+// freedByFile is freedBy for a path: the bytes that removing the file gives
+// back to the disk limit, which is what the usage walk counts for it. It has to
+// be asked before the file is removed.
+func (fs *Filesystem) freedByFile(root *os.Root, name string, st os.FileInfo) int64 {
+	size := freedBy(st)
+	if size <= 0 {
+		return size
+	}
+	return fs.chargedSize(root, name, size)
 }

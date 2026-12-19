@@ -245,6 +245,9 @@ func (fs *Filesystem) Touch(p string, flag int, mode os.FileMode) (File, error) 
 		return nil, errors.Wrap(err, "server/filesystem: touch: failed to stat file handle")
 	}
 	currentSize := st.Size()
+	// Bytes of the file that are not counted against the limit (shared extents,
+	// see chargedSize). Read before the file changes.
+	shared := fs.sharedBytes(f, currentSize)
 
 	if flag&os.O_TRUNC != 0 && currentSize > 0 {
 		if err := f.Truncate(0); err != nil {
@@ -252,11 +255,14 @@ func (fs *Filesystem) Touch(p string, flag int, mode os.FileMode) (File, error) 
 			return nil, errors.Wrap(err, "server/filesystem: touch: failed to truncate file")
 		}
 		// Truncating changes the file in place, which frees its space even when it
-		// has other hard links.
-		fs.addDisk(-currentSize)
-		currentSize = 0
+		// has other hard links. Only what was counted is given back.
+		fs.addDisk(-(currentSize - shared))
+		currentSize, shared = 0, 0
 	}
-	return newQuotaFile(fs, f, currentSize), nil
+	qf := newQuotaFile(fs, f, currentSize)
+	qf.shared = shared
+	qf.appends = flag&os.O_APPEND != 0
+	return qf, nil
 }
 
 // touch opens the given file, creating it and any parent directories that are
@@ -438,7 +444,8 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode os.FileMo
 	// The file is truncated in place, which frees its space even when it has
 	// other hard links.
 	c = st.Size()
-	freed := c
+	// Only what was counted for the old content is given back (see chargedSize).
+	freed := c - fs.sharedBytes(f, c)
 
 	// Reserve the space before writing, so that concurrent writes cannot all use
 	// the space that is left.
@@ -608,7 +615,8 @@ func (fs *Filesystem) renameOver(tmp, target string) error {
 	if oerr == nil {
 		if ost, err := old.Stat(); err == nil {
 			if s, ok := ost.Sys().(*syscall.Stat_t); ok && s.Nlink == 0 {
-				fs.adjustDisk(-ost.Size())
+				// The handle is still open, so its extents can still be read.
+				fs.adjustDisk(-(ost.Size() - fs.sharedBytes(old, ost.Size())))
 			}
 		}
 	}
@@ -1092,7 +1100,7 @@ func (fs *Filesystem) Delete(p string) error {
 	if st.IsDir() {
 		size, _ = fs.freedByDirectory(p)
 	} else {
-		size = freedBy(st)
+		size = fs.freedByFile(root, p, st)
 	}
 
 	if err := root.RemoveAll(p); err != nil {
@@ -1103,7 +1111,7 @@ func (fs *Filesystem) Delete(p string) error {
 			if st.IsDir() {
 				remaining, _ = fs.freedByDirectory(p)
 			} else {
-				remaining = freedBy(st)
+				remaining = fs.freedByFile(root, p, st)
 			}
 		}
 		if remaining < size {
