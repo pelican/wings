@@ -4,6 +4,7 @@ package filesystem
 
 import (
 	fs2 "io/fs"
+	"os"
 	"slices"
 	"sync"
 	"syscall"
@@ -191,7 +192,7 @@ func (fs *Filesystem) freedByDirectory(dir string) (int64, error) {
 	var size int64
 	linked := make(map[uint64]*inode)
 
-	err = fs2.WalkDir(rootDirFS{root}, dir, func(_ string, d fs2.DirEntry, err error) error {
+	err = fs2.WalkDir(rootDirFS{root}, dir, func(p string, d fs2.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs2.ErrNotExist) {
 				return nil
@@ -210,12 +211,12 @@ func (fs *Filesystem) freedByDirectory(dir string) (int64, error) {
 		}
 		s, ok := st.Sys().(*syscall.Stat_t)
 		if !ok || s.Nlink <= 1 {
-			size += st.Size()
+			size += fs.chargedSize(root, p, st.Size())
 			return nil
 		}
 		in, ok := linked[s.Ino]
 		if !ok {
-			in = &inode{size: st.Size(), links: uint64(s.Nlink)}
+			in = &inode{size: fs.chargedSize(root, p, st.Size()), links: uint64(s.Nlink)}
 			linked[s.Ino] = in
 		}
 		in.seen++
@@ -247,7 +248,7 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 	var size int64
 	var links []uint64
 
-	err = fs2.WalkDir(rootDirFS{root}, dir, func(_ string, d fs2.DirEntry, err error) error {
+	err = fs2.WalkDir(rootDirFS{root}, dir, func(p string, d fs2.DirEntry, err error) error {
 		if err != nil {
 			// A file or directory disappearing while we are walking is expected on a
 			// running server; skip over it rather than aborting the entire calculation.
@@ -277,7 +278,7 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 			links = append(links, s.Ino)
 		}
 
-		size += st.Size()
+		size += fs.chargedSize(root, p, st.Size())
 
 		return nil
 	})
@@ -328,4 +329,29 @@ func (fs *Filesystem) adjustDisk(size int64) int64 {
 // Updates the disk usage for the Filesystem instance.
 func (fs *Filesystem) addDisk(i int64) int64 {
 	return fs.quota.Add(i)
+}
+
+// chargedSize is the part of a regular file's size that counts against the
+// server's disk limit. Normally that is the whole size. With
+// system.skip_shared_extents on, bytes in extents the filesystem reports as
+// shared with another file (reflinks) are left out, since the server does not
+// own them alone. If the extent map cannot be read the whole size counts, so a
+// failure can never make a server's usage smaller than upstream's.
+func (fs *Filesystem) chargedSize(root *os.Root, name string, size int64) int64 {
+	if !fs.skipSharedExtents || size <= 0 {
+		return size
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return size
+	}
+	defer f.Close()
+	shared, err := sharedExtentBytes(f, size)
+	if err != nil || shared <= 0 {
+		return size
+	}
+	if shared >= size {
+		return 0
+	}
+	return size - shared
 }

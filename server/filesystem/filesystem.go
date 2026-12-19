@@ -29,6 +29,7 @@ type Filesystem struct {
 	lastLookupTime    *usageLookupTime
 	lookupInProgress  *system.AtomicBool
 	diskCheckInterval time.Duration
+	skipSharedExtents bool
 	denylist          *ignore.GitIgnore
 
 	// hasDenylist is false when the egg has no denylist, so that checks against it
@@ -73,6 +74,7 @@ func New(path string, size int64, denylist []string) (*Filesystem, error) {
 	fs := &Filesystem{
 		rootPath:          path,
 		diskCheckInterval: time.Duration(config.Get().System.DiskCheckInterval),
+		skipSharedExtents: config.Get().System.SkipSharedExtents,
 		lastLookupTime:    &usageLookupTime{},
 		lookupInProgress:  system.NewAtomicBool(false),
 		denylist:          ignore.CompileIgnoreLines(denylist...),

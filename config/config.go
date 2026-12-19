@@ -239,6 +239,13 @@ type SystemConfiguration struct {
 	// disk usage is not a concern.
 	DiskCheckInterval int64 `default:"150" yaml:"disk_check_interval"`
 
+	// SkipSharedExtents makes the disk usage walk count only the bytes a server owns
+	// alone. Bytes in extents the filesystem reports as shared (XFS/btrfs reflinks,
+	// e.g. a game tree cloned from a common base copy) are not charged to the server,
+	// so a server's limit covers what it really adds. Off by default; on filesystems
+	// without shared extents it changes nothing.
+	SkipSharedExtents bool `default:"false" yaml:"skip_shared_extents"`
+
 	// Quotas define is quota management is enabled on the Data directory
 	Quotas struct {
 		Enabled bool `json:"enabled" yaml:"enabled" default:"false"`
