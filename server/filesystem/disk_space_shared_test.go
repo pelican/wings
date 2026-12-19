@@ -354,3 +354,80 @@ func TestSharedMoreThanOnce(t *testing.T) {
 		}
 	}
 }
+
+// A write into shared bytes that cannot fit, or that writes nothing, must leave
+// the usage and the file's shared bytes as they were.
+func TestSharedExtentsQuotaFailedWrite(t *testing.T) {
+	const mb = 1 << 20
+	// 4 MB used; 16 MB of shared bytes fit under the limit, 16 MB and 1 MB more do not.
+	fs, _ := sharedVolume(t, true, 20*mb+mb/2)
+	f, err := fs.Touch("game.vpk", os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{6}, 2*mb), 15*mb); !IsErrorCode(err, ErrCodeDiskSpace) {
+		t.Errorf("write into shared bytes that also grows past the limit: err = %v, want a disk space error", err)
+	}
+	if got := fs.CachedUsage(); got != 4*mb {
+		t.Errorf("usage after the refused write = %d MB, want 4 MB", got/mb)
+	}
+	// The shared bytes are still known, so a write that fits still counts them.
+	if _, err := f.WriteAt(bytes.Repeat([]byte{6}, mb), 2*mb); err != nil {
+		t.Fatal(err)
+	}
+	if got := fs.CachedUsage(); got != 20*mb {
+		t.Errorf("usage after a write that fits = %d MB, want 20 MB", got/mb)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A write that fails without writing anything changes nothing.
+	fs, _ = sharedVolume(t, true, 0)
+	f, err = fs.Touch("game.vpk", os.O_RDONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.WriteAt(bytes.Repeat([]byte{6}, mb), 2*mb); err == nil || n != 0 {
+		t.Fatalf("write to a read-only handle: n = %d, err = %v, want 0 and an error", n, err)
+	}
+	if got := fs.CachedUsage(); got != 4*mb {
+		t.Errorf("usage after a write that wrote nothing = %d MB, want 4 MB", got/mb)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A usage walk while a file is open counts it as it is on disk. Later writes
+// through that handle into bytes that are still shared must be counted again.
+func TestSharedExtentsQuotaWalkWhileOpen(t *testing.T) {
+	const mb = 1 << 20
+	fs, walk := sharedVolume(t, true, 0)
+	f, err := fs.Touch("game.vpk", os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(bytes.Repeat([]byte{7}, mb), 2*mb); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.recalculateDiskUsage(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := fs.CachedUsage(); got != 5*mb {
+		t.Fatalf("usage after the walk = %d MB, want 5 MB", got/mb)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{8}, mb), 8*mb); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if kept, walked := fs.CachedUsage(), walk(); kept < walked {
+		t.Errorf("usage kept after writing into still-shared bytes = %d MB, below a walk's %d MB", kept/mb, walked/mb)
+	}
+}

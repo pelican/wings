@@ -170,6 +170,7 @@ func (fs *Filesystem) recalculateDiskUsage(force bool) (int64, error) {
 		return fs.quota.Usage(), err
 	}
 	fs.quota.SetUsage(size)
+	fs.usageGen.Add(1)
 
 	return size, err
 }

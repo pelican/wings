@@ -30,7 +30,10 @@ type Filesystem struct {
 	lookupInProgress  *system.AtomicBool
 	diskCheckInterval time.Duration
 	skipSharedExtents bool
-	denylist          *ignore.GitIgnore
+	// usageGen goes up each time a usage walk sets the usage, so an open file
+	// knows that its own reading of its shared bytes is out of date.
+	usageGen atomic.Uint64
+	denylist *ignore.GitIgnore
 
 	// hasDenylist is false when the egg has no denylist, so that checks against it
 	// can skip resolving symlinks.
