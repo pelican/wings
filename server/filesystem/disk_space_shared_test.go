@@ -1882,3 +1882,146 @@ func TestSharedExtentsWriteKeepsOtherWrites(t *testing.T) {
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// TestSharedExtentsWriteWalkDuringUpload checks that a usage walk while Write
+// waits for more content keeps what Write counted up front for the content
+// still to come, so the upload ends counted in full.
+func TestSharedExtentsWriteWalkDuringUpload(t *testing.T) {
+	const mb = 1 << 20
+	fs, walk := sharedVolume(t, true, 0)
+	if _, err := fs.recalculateDiskUsage(true); err != nil {
+		t.Fatal(err)
+	}
+	sent, more := make(chan struct{}), make(chan struct{})
+	first := true
+	r := io.MultiReader(bytes.NewReader(bytes.Repeat([]byte{5}, mb)), readerFunc(func(p []byte) (int, error) {
+		if first {
+			first = false
+			close(sent)
+			<-more
+		}
+		return 0, io.EOF
+	}), bytes.NewReader(bytes.Repeat([]byte{6}, 9*mb)))
+	done := make(chan error, 1)
+	go func() { done <- fs.Write("up.bin", r, 10*mb, 0o644) }()
+	<-sent
+	// 1 MB is on the disk, 9 MB are counted up front and still to come.
+	if _, err := fs.recalculateDiskUsage(true); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fs.CachedUsage(), walk()+9*mb; got != want {
+		close(more)
+		if err := <-done; err != nil {
+			t.Log(err)
+		}
+		t.Fatalf("usage after a walk during the upload = %d bytes, want %d (the walk and the 9 MB to come)", got, want)
+	}
+	close(more)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if kept, walked := fs.CachedUsage(), walk(); kept != walked {
+		t.Fatalf("after the upload: usage kept = %d bytes, a walk counts %d", kept, walked)
+	}
+}
+
+// TestSharedExtentsTruncateRootKeepsOrphans checks that clearing the server's
+// directory keeps what is counted for a removed file that is still open, so
+// closing it later gives back only that.
+func TestSharedExtentsTruncateRootKeepsOrphans(t *testing.T) {
+	const mb = 1 << 20
+	fs, walk := sharedVolume(t, true, 0)
+	if _, err := fs.recalculateDiskUsage(true); err != nil {
+		t.Fatal(err)
+	}
+	f, err := fs.Touch("own.dat", os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Delete("own.dat"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{7}, mb), 4*mb); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.TruncateRootDirectory(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fs.CachedUsage(); got != mb {
+		t.Fatalf("usage after clearing the directory = %d bytes, want the 1 MB still on the open removed file", got)
+	}
+	if err := fs.Writefile("new.dat", bytes.NewReader(bytes.Repeat([]byte{8}, 2*mb))); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if kept, walked := fs.CachedUsage(), walk(); kept != walked || walked != 2*mb {
+		t.Fatalf("after the close: usage kept = %d bytes, a walk counts %d, want 2 MB both", kept, walked)
+	}
+}
+
+// TestSharedExtentsTruncateRemovedFileLookupFails checks that when a removed,
+// open file is grown and what it counts for afterwards cannot be read, what
+// is kept for it stays counted across the walk that follows, until its handle
+// closes.
+func TestSharedExtentsTruncateRemovedFileLookupFails(t *testing.T) {
+	const mb = 1 << 20
+	fs, walk := sharedVolume(t, true, 0)
+	if _, err := fs.recalculateDiskUsage(true); err != nil {
+		t.Fatal(err)
+	}
+	f, err := fs.Touch("game.vpk", os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Delete("game.vpk"); err != nil {
+		t.Fatal(err)
+	}
+	before := fs.CachedUsage()
+	// Only the measure after the truncate, over the whole new size, fails.
+	orig := readExtents
+	readExtents = func(f *os.File, start, end int64, sync bool, visit func(logical, physical, length uint64, shared bool)) (int64, error) {
+		if start == 0 && end == 17*mb {
+			return 0, syscall.EIO
+		}
+		return orig(f, start, end, sync, visit)
+	}
+	err = f.Truncate(17 * mb)
+	readExtents = orig
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fs.CachedUsage(); got < before+mb {
+		t.Fatalf("usage after growing the removed file by 1 MB = %d bytes, want at least %d", got, before+mb)
+	}
+	kept := fs.CachedUsage() - before
+	if _, err := fs.recalculateDiskUsage(true); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fs.CachedUsage(), walk()+kept; got != want {
+		t.Fatalf("usage after a walk = %d bytes, want %d: the walk and the %d kept for the removed file", got, want, kept)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, walked := fs.CachedUsage(), walk(); got != walked {
+		t.Fatalf("after the close: usage kept = %d bytes, a walk counts %d", got, walked)
+	}
+}
+
+// TestSharedExtentsWriteShortThenWalk checks that what Write counted up front
+// for content that never arrived is gone once Write is done, also for the
+// walks that follow.
+func TestSharedExtentsWriteShortThenWalk(t *testing.T) {
+	fs, walk := sharedVolume(t, true, 0)
+	if err := fs.Write("new.dat", bytes.NewReader(bytes.Repeat([]byte{5}, 10<<10)), 100<<10, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.recalculateDiskUsage(true); err != nil {
+		t.Fatal(err)
+	}
+	if kept, walked := fs.CachedUsage(), walk(); kept != walked {
+		t.Fatalf("usage after a walk = %d bytes, a walk counts %d", kept, walked)
+	}
+}

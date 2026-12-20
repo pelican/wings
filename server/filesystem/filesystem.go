@@ -44,7 +44,11 @@ type Filesystem struct {
 	// removed. Both under mu. See openFile.
 	open        map[fileKey]*openFile
 	orphanTotal int64
-	denylist    *ignore.GitIgnore
+	// prepaidTotal is what Write has counted up front for content that has not
+	// arrived yet, under mu. A usage walk cannot see it on the disk, so it adds
+	// it back, like orphanTotal.
+	prepaidTotal int64
+	denylist     *ignore.GitIgnore
 
 	// hasDenylist is false when the egg has no denylist, so that checks against it
 	// can skip resolving symlinks.
@@ -628,10 +632,12 @@ func (fs *Filesystem) writeCounted(root *os.Root, p string, f *os.File, r io.Rea
 	// What is not used, if less arrives, is given back at the end.
 	fs.quota.Add(newSize)
 	qf.prepaid = newSize
+	fs.prepaidTotal += newSize
 	fs.mu.Unlock()
 	defer func() {
 		fs.mu.Lock()
 		fs.quota.Add(-qf.prepaid)
+		fs.prepaidTotal -= qf.prepaid
 		qf.prepaid = 0
 		fs.mu.Unlock()
 	}()
@@ -1232,7 +1238,15 @@ func (fs *Filesystem) TruncateRootDirectory() error {
 		return errors.Wrap(err, "server/filesystem: truncate: failed to remove root directory contents")
 	}
 
-	// Set the disk space back to zero.
+	// Set the disk space back to zero. With the key on, what is still counted
+	// for removed files that are open and for content Write has yet to receive
+	// stays: their handles can still write, and give it back when they finish.
+	if fs.skipSharedExtents {
+		fs.mu.Lock()
+		fs.quota.SetUsage(fs.orphanTotal + fs.prepaidTotal)
+		fs.mu.Unlock()
+		return nil
+	}
 	fs.quota.SetUsage(0)
 
 	return nil

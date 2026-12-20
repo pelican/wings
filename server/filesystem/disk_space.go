@@ -159,8 +159,9 @@ func (fs *Filesystem) recalculateDiskUsage(force bool) (int64, error) {
 	// the cache once we've gotten it.
 	w, err := fs.walkUsage(".")
 	// Bytes that handles on removed files have added since (see openFile) are
-	// not in any directory, but still on the disk.
-	size := w.size + fs.orphanTotal
+	// not in any directory, but still on the disk. What Write counted up front
+	// for content still to come is not on the disk yet, but stays counted.
+	size := w.size + fs.orphanTotal + fs.prepaidTotal
 
 	// Always record the lookup, even if there is an error, so that a temporary
 	// error does not cause an endless loop of determining the disk size.

@@ -271,6 +271,7 @@ func (f *quotaFile) writeCounted(p []byte, off int64, write func() (int, error))
 			f.fs.quota.Add(need)
 		}
 		f.prepaid -= paid
+		f.fs.prepaidTotal -= paid
 	}
 
 	n, err := write()
@@ -439,7 +440,9 @@ func (f *quotaFile) truncateCounted(size int64) error {
 	if err != nil {
 		// The file is truncated, but what it counts for now cannot be read. Keep
 		// what was counted and reserved, which is not too little, and have the
-		// usage counted again.
+		// usage counted again. A walk cannot find a removed file, so what is
+		// kept for one goes in its orphan record (see openFile).
+		f.orphanChange(st, reserved)
 		f.fs.expireUsage()
 		return nil
 	}
