@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"syscall"
 )
 
 // File is the handle returned by [Filesystem.Touch]. Writes made through it are
@@ -34,6 +35,33 @@ type quotaFile struct {
 	// appends is set for a file opened with O_APPEND: its writes land at the end
 	// of the file whatever the offset says.
 	appends bool
+	// unlinked is set, with system.skip_shared_extents on, once a change was
+	// made through this handle to a file that had no name left (see
+	// recountIfUnlinked).
+	unlinked bool
+}
+
+// hasNoName reports whether the file has no name left: it was removed or
+// replaced while a handle on it stayed open.
+func hasNoName(st os.FileInfo) bool {
+	s, ok := st.Sys().(*syscall.Stat_t)
+	return ok && s.Nlink == 0
+}
+
+// recountIfUnlinked has the usage counted again once a handle that changed a
+// file with no name left is done with it. What removed the file gave back what
+// it counted for, and a usage walk no longer finds it. Changes made to it after
+// that are still checked against the limit and counted when they add bytes, so
+// the limit holds while the handle is open, but they never give bytes back a
+// second time. The file's blocks are freed when its last handle closes, and
+// the recount then takes what was added off again.
+func (f *quotaFile) recountIfUnlinked() {
+	if !f.unlinked {
+		return
+	}
+	f.fs.mu.Lock()
+	defer f.fs.mu.Unlock()
+	f.fs.expireUsage()
 }
 
 func newQuotaFile(fs *Filesystem, file *os.File, size int64) *quotaFile {
@@ -146,7 +174,12 @@ func (f *quotaFile) writeCounted(p []byte, off int64, write func() (int, error))
 		return 0, newFilesystemError(ErrCodeDiskSpace, nil)
 	}
 	growth := max(end-live, 0)
-	over := f.sharedUnder(start, len(p), live)
+	over, err := f.sharedUnder(start, len(p), live)
+	if err != nil {
+		// What the write would copy cannot be read, so it cannot be checked
+		// against the limit: refuse it rather than let it through uncounted.
+		return 0, err
+	}
 	if reserve := over.bytes + growth; reserve > 0 {
 		if err := f.fs.HasSpaceFor(reserve); err != nil {
 			return 0, err
@@ -168,6 +201,9 @@ func (f *quotaFile) writeCounted(p []byte, off int64, write func() (int, error))
 	f.fs.quota.Add((copied + grown) - (over.bytes + growth))
 	if copied > 0 {
 		f.fs.expireIfInside(over.onDisk)
+	}
+	if n > 0 && hasNoName(st) {
+		f.unlinked = true
 	}
 	return n, err
 }
@@ -210,36 +246,44 @@ func blockEnd(start int64, n int, bs, live int64) int64 {
 // and only blocks that already exist can be shared. A write that starts past
 // the end of the file also changes the block the file ended in: the rest of
 // that block is filled with zeros.
-func (f *quotaFile) sharedUnder(start int64, n int, live int64) sharedSpan {
+func (f *quotaFile) sharedUnder(start int64, n int, live int64) (sharedSpan, error) {
 	s := sharedSpan{bs: blockSize(f.File)}
 	lo := min(start, live)
 	lo -= lo % s.bs
 	hi := blockEnd(start, n, s.bs, live)
 	if lo >= hi {
-		return s
+		return s, nil
 	}
-	read := func(sync bool) bool {
-		s.inFile, s.onDisk = s.inFile[:0], s.onDisk[:0]
-		shared, err := sharedExtentBytes(f.File, lo, hi, sync, func(logical, physical, length uint64) {
+	read := func(sync bool) error {
+		s.bytes, s.inFile, s.onDisk = 0, s.inFile[:0], s.onDisk[:0]
+		shared, err := readExtents(f.File, lo, hi, sync, func(logical, physical, length uint64) {
 			s.inFile = append(s.inFile, sharedRun{logical, logical + length})
 			s.onDisk = append(s.onDisk, sharedRun{physical, physical + length})
 		})
-		if err != nil || shared <= 0 {
-			// Nothing shared, or the extent map cannot be read, in which case
-			// the usage walk counts the whole file and nothing is left to add.
-			s.bytes, s.inFile, s.onDisk = 0, nil, nil
-			return false
+		if err != nil {
+			s.inFile, s.onDisk = nil, nil
+			if noExtentMap(err) {
+				// No extent map on this filesystem: no shared bytes, and the
+				// usage walk counts the whole file.
+				return nil
+			}
+			return err
 		}
-		s.bytes = shared
-		return true
+		s.bytes = max(shared, 0)
+		return nil
 	}
 	// Blocks written a moment ago, through any handle, still read as shared
 	// until they are on the disk. Only when the blocks look shared is the file
 	// written back and read again, so that they are not counted twice.
-	if read(false) {
-		read(true)
+	if err := read(false); err != nil {
+		return sharedSpan{bs: s.bs}, err
 	}
-	return s
+	if s.bytes > 0 {
+		if err := read(true); err != nil {
+			return sharedSpan{bs: s.bs}, err
+		}
+	}
+	return s, nil
 }
 
 // truncateCounted is Truncate with system.skip_shared_extents on. What the
@@ -259,14 +303,22 @@ func (f *quotaFile) truncateCounted(size int64) error {
 		return err
 	}
 	live := st.Size()
-	shared, runs := f.fs.sharedOf(f.File, live)
+	// A file that cannot be measured is not truncated: what the truncate gives
+	// back or copies could not be counted.
+	shared, runs, err := f.fs.sharedOf(f.File, live)
+	if err != nil {
+		return err
+	}
 	before := live - shared
 	growth := max(size-live, 0)
 	var edgeShared int64
 	if edge := min(size, live); shared > 0 && edge > 0 && size != live {
 		if bs := blockSize(f.File); edge%bs != 0 {
 			// The file was written back for the read above, so this needs no sync.
-			edgeShared, _ = sharedExtentBytes(f.File, edge-edge%bs, edge, false, nil)
+			edgeShared, err = readExtents(f.File, edge-edge%bs, edge, false, nil)
+			if err != nil {
+				return err
+			}
 			edgeShared = max(edgeShared, 0)
 		}
 	}
@@ -281,14 +333,31 @@ func (f *quotaFile) truncateCounted(size int64) error {
 		f.fs.quota.Add(-reserved)
 		return err
 	}
-	after := size
-	if shared > 0 {
-		// Truncating cannot make bytes shared, so a file without any has none now.
-		s, _ := f.fs.sharedOf(f.File, size)
-		after = size - s
-	}
-	f.fs.quota.Add((after - before) - reserved)
 	f.size = size
+	// What the file counts for now, less what it counted for before. A file
+	// with no name left was given back in full by what removed it, so cutting
+	// it down gives nothing back again (see recountIfUnlinked).
+	change := func(after int64) int64 {
+		if hasNoName(st) {
+			f.unlinked = true
+			return max(after-before, 0)
+		}
+		return after - before
+	}
+	if shared == 0 {
+		// Truncating cannot make bytes shared, so a file without any has none now.
+		f.fs.quota.Add(change(size) - reserved)
+		return nil
+	}
+	after, _, err := f.fs.sharedOf(f.File, size)
+	if err != nil {
+		// The file is truncated, but what it counts for now cannot be read. Keep
+		// what was counted and reserved, which is not too little, and have the
+		// usage counted again.
+		f.fs.expireUsage()
+		return nil
+	}
+	f.fs.quota.Add(change(size-after) - reserved)
 	f.fs.expireIfInside(runs)
 	return nil
 }
@@ -350,6 +419,8 @@ func (f *quotaFile) Close() error {
 		// counted it, and is not this handle's to settle.
 		if !f.fs.skipSharedExtents {
 			f.fs.adjustDisk(st.Size() - f.size)
+		} else {
+			f.recountIfUnlinked()
 		}
 		// Keep the size in line with what is now counted against the quota, so a
 		// caller that removes the file can release exactly that much.

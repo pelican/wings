@@ -3,6 +3,7 @@
 package filesystem
 
 import (
+	"errors"
 	"os"
 	"unsafe"
 
@@ -138,4 +139,11 @@ func blockSize(f *os.File) int64 {
 		return 4096
 	}
 	return int64(st.Bsize)
+}
+
+// noExtentMap reports whether err says that the file has no extent map to
+// read at all, as on a filesystem without FIEMAP, rather than that reading it
+// failed. Such a file has no shared bytes that Wings can know of.
+func noExtentMap(err error) bool {
+	return errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.ENOSYS)
 }

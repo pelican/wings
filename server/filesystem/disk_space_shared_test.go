@@ -4,12 +4,14 @@ package filesystem
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -690,6 +692,150 @@ func TestSharedExtentsQuotaAppend(t *testing.T) {
 	}
 }
 
+// failExtents makes every read of an extent map fail with err, until the
+// returned function is called or the test ends.
+func failExtents(t *testing.T, err error) (restore func()) {
+	t.Helper()
+	old := readExtents
+	readExtents = func(*os.File, int64, int64, bool, func(logical, physical, length uint64)) (int64, error) {
+		return 0, err
+	}
+	restore = func() { readExtents = old }
+	t.Cleanup(restore)
+	return restore
+}
+
+// When the extent map of a file cannot be read, nothing may get past the disk
+// limit uncounted and nothing may be given back that was not counted: a write
+// or truncate through a handle is refused, and removing or emptying a file
+// gives nothing back and has the usage counted again.
+func TestSharedExtentsLookupFails(t *testing.T) {
+	const mb = 1 << 20
+	old := recountDelay
+	recountDelay = 0
+	t.Cleanup(func() { recountDelay = old })
+
+	t.Run("write and truncate are refused", func(t *testing.T) {
+		fs, _ := sharedVolume(t, true, 0)
+		f, err := fs.Touch("game.vpk", os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		failExtents(t, syscall.EIO)
+		if n, err := f.WriteAt(bytes.Repeat([]byte{2}, mb), 2*mb); !errors.Is(err, syscall.EIO) || n != 0 {
+			t.Errorf("write into the file: n = %d, err = %v, want 0 and the lookup error", n, err)
+		}
+		if err := f.Truncate(8*mb + 100); !errors.Is(err, syscall.EIO) {
+			t.Errorf("truncate: err = %v, want the lookup error", err)
+		}
+		if st, _ := f.Stat(); st.Size() != 16*mb {
+			t.Errorf("file size = %d, want 16 MB as before", st.Size())
+		}
+		if got := fs.CachedUsage(); got != 4*mb {
+			t.Errorf("usage = %d bytes, want 4 MB as before", got)
+		}
+		// A write past the end touches no existing block: no lookup, no refusal.
+		if _, err := f.WriteAt(bytes.Repeat([]byte{2}, mb), 16*mb); err != nil {
+			t.Errorf("write past the end: %v", err)
+		}
+		if got := fs.CachedUsage(); got != 5*mb {
+			t.Errorf("usage after 1 MB past the end = %d bytes, want 5 MB", got)
+		}
+	})
+	for name, remove := range map[string]func(fs *Filesystem) error{
+		"delete a file": func(fs *Filesystem) error { return fs.Delete("own.dat") },
+		"delete a directory": func(fs *Filesystem) error {
+			if err := fs.Rename("own.dat", "d/own.dat"); err != nil {
+				return err
+			}
+			return fs.Delete("d")
+		},
+		"open with truncate": func(fs *Filesystem) error {
+			f, err := fs.Touch("own.dat", os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				return err
+			}
+			return f.Close()
+		},
+		"replace the content": func(fs *Filesystem) error {
+			return fs.Write("own.dat", bytes.NewReader(nil), 0, 0o644)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, walk := sharedVolume(t, true, 0)
+			if err := os.Mkdir(filepath.Join(fs.Path(), "d"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// A fresh lookup, so that only a recount makes the next one walk again.
+			if _, err := fs.recalculateDiskUsage(true); err != nil {
+				t.Fatal(err)
+			}
+			restore := failExtents(t, syscall.EIO)
+			if err := remove(fs); err != nil {
+				t.Fatal(err)
+			}
+			// The 4 MB of own.dat are gone but could not be measured: still counted.
+			if got := fs.CachedUsage(); got != 4*mb {
+				t.Errorf("usage = %d bytes, want the 4 MB still counted", got)
+			}
+			restore()
+			walked := walk()
+			if got, err := fs.DiskUsage(false); err != nil || got != walked || walked != 0 {
+				t.Errorf("the next lookup gives %d bytes (err %v), a walk %d, want 0 both", got, err, walked)
+			}
+		})
+	}
+	t.Run("the walk counts the whole file", func(t *testing.T) {
+		fs, _ := sharedVolume(t, true, 0)
+		failExtents(t, syscall.EIO)
+		if got, err := fs.DirectorySize("."); err != nil || got != 20*mb {
+			t.Errorf("walk = %d bytes (err %v), want all 20 MB", got, err)
+		}
+	})
+}
+
+// On a filesystem without an extent map there are no shared bytes to leave
+// out: with the key on everything is counted in full, and nothing is refused.
+func TestSharedExtentsNoExtentMap(t *testing.T) {
+	const mb = 1 << 20
+	fs, _ := sharedVolume(t, true, 0)
+	failExtents(t, syscall.EOPNOTSUPP)
+	same := func(what string, want int64) {
+		t.Helper()
+		walked, err := fs.DirectorySize(".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kept := fs.CachedUsage(); kept != walked || walked != want {
+			t.Errorf("%s: kept %d bytes, a walk %d, want %d both", what, kept, walked, want)
+		}
+	}
+	if _, err := fs.recalculateDiskUsage(true); err != nil {
+		t.Fatal(err)
+	}
+	same("at the start", 20*mb)
+	f, err := fs.Touch("game.vpk", os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{2}, mb), 2*mb); err != nil {
+		t.Fatal(err)
+	}
+	same("after a write in place", 20*mb)
+	if err := f.Truncate(8*mb + 100); err != nil {
+		t.Fatal(err)
+	}
+	same("after a truncate", 12*mb+100)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Delete("game.vpk"); err != nil {
+		t.Fatal(err)
+	}
+	same("after a delete", 4*mb)
+}
+
 // A shared extent that is encoded (compressed) is counted like one that is not
 // shared: where it sits on the disk says nothing about its length there.
 func TestLeftOut(t *testing.T) {
@@ -1127,5 +1273,359 @@ func TestSharedExtentsQuotaWalkDuringWrites(t *testing.T) {
 	t.Logf("%d walks ran during 600 writes", n)
 	if kept != walked {
 		t.Errorf("usage kept = %d bytes, a walk counts %d (off by %d)", kept, walked, kept-walked)
+	}
+}
+
+// TestSharedExtentsQuotaManyAtOnce runs many changes to the same few files at
+// the same time, through everything Wings changes a file with: handles that
+// write, append and truncate, opens with truncate, replacements and, in the
+// second half of the rounds, deletes. Every change is measured, made and
+// settled as one step, so without deletes the kept usage equals a fresh walk
+// when they have all finished. A handle that goes on changing a file after it
+// was deleted stays counted for what it adds until it is closed: the kept
+// usage is then never below a walk, and the next lookup counts again and
+// agrees with it.
+func TestSharedExtentsQuotaManyAtOnce(t *testing.T) {
+	const mb = 1 << 20
+	old := recountDelay
+	recountDelay = 0
+	t.Cleanup(func() { recountDelay = old })
+	rounds := 12
+	if testing.Short() {
+		rounds = 4
+	}
+	for round := 0; round < rounds; round++ {
+		deletes := round >= rounds/2
+		fs, walk := sharedVolume(t, true, 0)
+		if _, err := fs.recalculateDiskUsage(true); err != nil {
+			t.Fatal(err)
+		}
+		names := []string{"game.vpk", "own.dat", "new.dat"}
+		ops := 7
+		if deletes {
+			ops = 9
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func(seed int64) {
+				defer wg.Done()
+				rng := rand.New(rand.NewSource(seed))
+				for i := 0; i < 60; i++ {
+					n := names[rng.Intn(len(names))]
+					var err error
+					switch rng.Intn(ops) {
+					case 0, 1, 2:
+						var f File
+						if f, err = fs.Touch(n, os.O_RDWR|os.O_CREATE, 0o644); err != nil {
+							break
+						}
+						for k := 0; k < 1+rng.Intn(3) && err == nil; k++ {
+							_, err = f.WriteAt(bytes.Repeat([]byte{byte(seed)}, 1+rng.Intn(100<<10)), rng.Int63n(17*mb))
+						}
+						if cerr := f.Close(); err == nil {
+							err = cerr
+						}
+					case 3:
+						var f File
+						if f, err = fs.Touch(n, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644); err != nil {
+							break
+						}
+						_, err = f.Write(bytes.Repeat([]byte{byte(seed)}, 1+rng.Intn(50<<10)))
+						if cerr := f.Close(); err == nil {
+							err = cerr
+						}
+					case 4:
+						var f File
+						if f, err = fs.Touch(n, os.O_WRONLY|os.O_CREATE, 0o644); err != nil {
+							break
+						}
+						err = f.Truncate(rng.Int63n(17 * mb))
+						if cerr := f.Close(); err == nil {
+							err = cerr
+						}
+					case 5:
+						var f File
+						if f, err = fs.Touch(n, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644); err != nil {
+							break
+						}
+						err = f.Close()
+					case 6:
+						l := rng.Intn(200 << 10)
+						err = fs.Write(n, bytes.NewReader(bytes.Repeat([]byte{byte(seed)}, l)), int64(l), 0o644)
+					case 7:
+						err = fs.Delete(n)
+					case 8:
+						l := rng.Intn(200 << 10)
+						err = fs.Writefile(n, bytes.NewReader(bytes.Repeat([]byte{byte(seed)}, l)))
+					}
+					if err != nil && !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("round %d: %v", round, err)
+						return
+					}
+				}
+			}(int64(round*100 + w + 1))
+		}
+		wg.Wait()
+		kept, walked := fs.CachedUsage(), walk()
+		if !deletes && kept != walked {
+			t.Fatalf("round %d: usage kept = %d bytes, a walk counts %d (off by %d)", round, kept, walked, kept-walked)
+		}
+		if kept < walked {
+			t.Fatalf("round %d: usage kept = %d bytes is below the %d a walk counts", round, kept, walked)
+		}
+		if got, err := fs.DiskUsage(false); err != nil || got != walked {
+			t.Fatalf("round %d: the next lookup gives %d bytes (err %v), a walk counts %d", round, got, err, walked)
+		}
+	}
+}
+
+// TestSharedExtentsChangesWaitForUsageLock checks that, with the key on,
+// every change that gives space back (delete, replace, replace in place,
+// symlink over a file) waits for the usage lock, so a usage walk never runs in
+// the middle of one, and that each still works once the lock is free.
+func TestSharedExtentsChangesWaitForUsageLock(t *testing.T) {
+	changes := []struct {
+		name string
+		do   func(fs *Filesystem) error
+	}{
+		{"delete a file", func(fs *Filesystem) error { return fs.Delete("own.dat") }},
+		{"delete a directory", func(fs *Filesystem) error { return fs.Delete("dir") }},
+		{"replace a file", func(fs *Filesystem) error { return fs.Writefile("own.dat", bytes.NewReader(nil)) }},
+		{"replace a file in place", func(fs *Filesystem) error {
+			return fs.Write("own.dat", bytes.NewReader([]byte("new")), 3, 0o644)
+		}},
+		{"symlink over a file", func(fs *Filesystem) error { return fs.RestoreSymlink("own.dat", "game.vpk") }},
+	}
+	for _, c := range changes {
+		t.Run(c.name, func(t *testing.T) {
+			fs, walk := sharedVolume(t, true, 0)
+			if err := fs.CreateDirectory("dir", "."); err != nil {
+				t.Fatal(err)
+			}
+			if err := fs.Writefile("dir/a.dat", bytes.NewReader(bytes.Repeat([]byte{2}, 1<<20))); err != nil {
+				t.Fatal(err)
+			}
+			fs.quota.SetUsage(walk())
+			before := fs.CachedUsage()
+
+			fs.mu.Lock()
+			done := make(chan error, 1)
+			go func() { done <- c.do(fs) }()
+			select {
+			case err := <-done:
+				fs.mu.Unlock()
+				t.Fatalf("finished while the usage lock was held (err = %v)", err)
+			case <-time.After(150 * time.Millisecond):
+			}
+			if got := fs.CachedUsage(); got != before {
+				fs.mu.Unlock()
+				t.Fatalf("usage changed while the usage lock was held: %d, was %d", got, before)
+			}
+			fs.mu.Unlock()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("did not finish once the usage lock was free")
+			}
+			if kept, walked := fs.CachedUsage(), walk(); kept != walked {
+				t.Fatalf("usage kept = %d bytes, a walk counts %d", kept, walked)
+			}
+		})
+	}
+}
+
+// TestSharedExtentsWriteSmallerOverLimit checks that, with the key on, a
+// server that is over its limit can still replace a file of its own with
+// smaller content, cannot replace it with larger content, and cannot replace a
+// shared file at all.
+func TestSharedExtentsWriteSmallerOverLimit(t *testing.T) {
+	fs, walk := sharedVolume(t, true, 1<<20)
+	// A second file of the server's own keeps it over the limit throughout.
+	if err := os.WriteFile(filepath.Join(fs.Path(), "big.dat"), bytes.Repeat([]byte{4}, 2<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs.quota.SetUsage(walk())
+	if fs.CachedUsage() <= fs.MaxDisk() {
+		t.Fatalf("setup: usage %d is not over the limit %d", fs.CachedUsage(), fs.MaxDisk())
+	}
+	if err := fs.Write("own.dat", bytes.NewReader(bytes.Repeat([]byte{3}, 1<<10)), 1<<10, 0o644); err != nil {
+		t.Fatalf("smaller content was refused: %v", err)
+	}
+	if kept, walked := fs.CachedUsage(), walk(); kept != walked {
+		t.Fatalf("usage kept = %d bytes, a walk counts %d", kept, walked)
+	}
+	err := fs.Write("own.dat", bytes.NewReader(bytes.Repeat([]byte{3}, 2<<10)), 2<<10, 0o644)
+	if !IsErrorCode(err, ErrCodeDiskSpace) {
+		t.Fatalf("larger content: err = %v, want no space", err)
+	}
+	if kept, walked := fs.CachedUsage(), walk(); kept != walked {
+		t.Fatalf("after the refusal: usage kept = %d bytes, a walk counts %d", kept, walked)
+	}
+	// Replacing a shared file gives nothing back, so even content smaller than
+	// the file does not fit, and the file is left as it was.
+	err = fs.Write("game.vpk", bytes.NewReader(bytes.Repeat([]byte{3}, 1<<10)), 1<<10, 0o644)
+	if !IsErrorCode(err, ErrCodeDiskSpace) {
+		t.Fatalf("smaller content over a shared file: err = %v, want no space", err)
+	}
+	if st, err := os.Stat(filepath.Join(fs.Path(), "game.vpk")); err != nil || st.Size() != 16<<20 {
+		t.Fatalf("the shared file was changed by the refused write (size %d, err %v)", st.Size(), err)
+	}
+	if kept, walked := fs.CachedUsage(), walk(); kept != walked {
+		t.Fatalf("after the second refusal: usage kept = %d bytes, a walk counts %d", kept, walked)
+	}
+}
+
+// TestSharedExtentsWriteShort checks that, with the key on, replacing a file
+// with content that turns out shorter than announced leaves the file at the
+// length that arrived, and counted at that length.
+func TestSharedExtentsWriteShort(t *testing.T) {
+	for _, name := range []string{"own.dat", "game.vpk", "new.dat"} {
+		t.Run(name, func(t *testing.T) {
+			fs, walk := sharedVolume(t, true, 0)
+			fs.quota.SetUsage(walk())
+			if err := fs.Write(name, bytes.NewReader(bytes.Repeat([]byte{5}, 10<<10)), 100<<10, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			st, err := os.Stat(filepath.Join(fs.Path(), name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Size() != 10<<10 {
+				t.Fatalf("file is %d bytes, want the %d that arrived", st.Size(), 10<<10)
+			}
+			if kept, walked := fs.CachedUsage(), walk(); kept != walked {
+				t.Fatalf("usage kept = %d bytes, a walk counts %d", kept, walked)
+			}
+		})
+	}
+}
+
+// TestSharedExtentsQuotaHandleOnRemovedFile checks a handle that stays open on
+// a file after Wings removed or replaced it. What removed the file gave its
+// bytes back, so cutting the file down through the handle gives nothing back a
+// second time. What the handle adds is counted while it is open, and once it
+// is closed the usage is counted again.
+func TestSharedExtentsQuotaHandleOnRemovedFile(t *testing.T) {
+	const mb = 1 << 20
+	old := recountDelay
+	recountDelay = 0
+	t.Cleanup(func() { recountDelay = old })
+	removals := map[string]func(fs *Filesystem) error{
+		"deleted":  func(fs *Filesystem) error { return fs.Delete("own.dat") },
+		"replaced": func(fs *Filesystem) error { return fs.Writefile("own.dat", bytes.NewReader(nil)) },
+	}
+	for name, remove := range removals {
+		// The handle writes inside the removed file without cutting it down first.
+		t.Run(name+", written to", func(t *testing.T) {
+			fs, walk := sharedVolume(t, true, 0)
+			if _, err := fs.recalculateDiskUsage(true); err != nil {
+				t.Fatal(err)
+			}
+			f, err := fs.Touch("own.dat", os.O_RDWR, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := remove(fs); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteAt(bytes.Repeat([]byte{7}, mb), 4*mb); err != nil {
+				t.Fatal(err)
+			}
+			if got := fs.CachedUsage(); got != mb {
+				t.Fatalf("usage after adding 1 MB to the removed file = %d bytes, want 1 MB", got)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			walked := walk()
+			if got, err := fs.DiskUsage(false); err != nil || got != walked || walked != 0 {
+				t.Fatalf("after the close the next lookup gives %d bytes (err %v), a walk %d, want 0 both", got, err, walked)
+			}
+		})
+		t.Run(name, func(t *testing.T) {
+			fs, walk := sharedVolume(t, true, 0)
+			if err := fs.Writefile("keep.dat", bytes.NewReader(bytes.Repeat([]byte{6}, 2*mb))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fs.recalculateDiskUsage(true); err != nil {
+				t.Fatal(err)
+			}
+			f, err := fs.Touch("own.dat", os.O_RDWR, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := remove(fs); err != nil {
+				t.Fatal(err)
+			}
+			if got := fs.CachedUsage(); got != 2*mb {
+				t.Fatalf("usage once own.dat is gone = %d bytes, want the 2 MB of keep.dat", got)
+			}
+			if err := f.Truncate(mb); err != nil {
+				t.Fatal(err)
+			}
+			if got := fs.CachedUsage(); got != 2*mb {
+				t.Fatalf("usage after cutting the removed file down = %d bytes, want 2 MB still", got)
+			}
+			if _, err := f.WriteAt(bytes.Repeat([]byte{7}, mb), mb); err != nil {
+				t.Fatal(err)
+			}
+			if got := fs.CachedUsage(); got != 3*mb {
+				t.Fatalf("usage after adding 1 MB to the removed file = %d bytes, want 3 MB", got)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			walked := walk()
+			if got, err := fs.DiskUsage(false); err != nil || got != walked || walked != 2*mb {
+				t.Fatalf("after the close the next lookup gives %d bytes (err %v), a walk %d, want 2 MB both", got, err, walked)
+			}
+		})
+	}
+}
+
+// TestSharedExtentsQuotaWriteToRemovedFile checks Write on a file that is
+// removed between Write opening it and Write measuring it. What removed the
+// file gave its bytes back, so Write gives nothing back for the old content a
+// second time, counts the new content while it writes it, and has the usage
+// counted again when it is done.
+func TestSharedExtentsQuotaWriteToRemovedFile(t *testing.T) {
+	const mb = 1 << 20
+	old := recountDelay
+	recountDelay = 0
+	t.Cleanup(func() { recountDelay = old })
+	fs, walk := sharedVolume(t, true, 0)
+	if err := fs.Writefile("keep.dat", bytes.NewReader(bytes.Repeat([]byte{6}, 2*mb))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.recalculateDiskUsage(true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write opens own.dat and then waits for the usage lock.
+	fs.mu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- fs.Write("own.dat", bytes.NewReader(bytes.Repeat([]byte{8}, mb)), mb, 0o644) }()
+	time.Sleep(150 * time.Millisecond)
+	// Meanwhile the file is removed and its 4 MB are given back, as Delete does.
+	if err := os.Remove(filepath.Join(fs.Path(), "own.dat")); err != nil {
+		fs.mu.Unlock()
+		t.Fatal(err)
+	}
+	fs.quota.Add(-4 * mb)
+	fs.mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	if got := fs.CachedUsage(); got != 3*mb {
+		t.Fatalf("usage after the write = %d bytes, want 3 MB: keep.dat and the 1 MB written", got)
+	}
+	walked := walk()
+	if got, err := fs.DiskUsage(false); err != nil || got != walked || walked != 2*mb {
+		t.Fatalf("the next lookup gives %d bytes (err %v), a walk %d, want 2 MB both", got, err, walked)
 	}
 }

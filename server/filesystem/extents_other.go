@@ -10,3 +10,5 @@ func sharedExtentBytes(_ *os.File, _, _ int64, _ bool, _ func(logical, physical,
 }
 
 func blockSize(_ *os.File) int64 { return 4096 }
+
+func noExtentMap(error) bool { return true }

@@ -275,7 +275,8 @@ func (fs *Filesystem) Touch(p string, flag int, mode os.FileMode) (File, error) 
 // counts for it, which with system.skip_shared_extents on leaves out its shared
 // bytes. The file is measured, emptied and settled under the usage lock, at the
 // size it has then, so that neither a usage walk nor another handle on the file
-// comes in between.
+// comes in between. A file that cannot be measured is emptied all the same, but
+// nothing is given back for it and the usage is counted again.
 func (fs *Filesystem) emptyCounted(f *os.File) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -284,12 +285,16 @@ func (fs *Filesystem) emptyCounted(f *os.File) error {
 	if err != nil {
 		return err
 	}
-	shared, runs := fs.sharedOf(f, st.Size())
+	shared, runs, lookupErr := fs.sharedOf(f, st.Size())
 	if err := f.Truncate(0); err != nil {
 		return err
 	}
 	fs.quota.Add(-(st.Size() - shared))
-	fs.expireIfInside(runs)
+	if lookupErr != nil {
+		fs.expireUsage()
+	} else {
+		fs.expireIfInside(runs)
+	}
 	return nil
 }
 
@@ -465,6 +470,10 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode os.FileMo
 	}
 	defer f.Close()
 
+	if fs.skipSharedExtents {
+		return fs.writeCounted(root, p, f, r, newSize, created)
+	}
+
 	st, err = f.Stat()
 	if err != nil {
 		return errors.Wrap(err, "server/filesystem: write: failed to stat file handle")
@@ -472,9 +481,7 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode os.FileMo
 	// The file is truncated in place, which frees its space even when it has
 	// other hard links.
 	c = st.Size()
-	// Only what was counted for the old content is given back (see chargedSizeRuns).
-	oldShared, oldRuns := fs.sharedOf(f, c)
-	freed := c - oldShared
+	freed := c
 
 	// Reserve the space before writing, so that concurrent writes cannot all use
 	// the space that is left.
@@ -504,7 +511,6 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode os.FileMo
 			}
 			return errors.Wrap(err, "server/filesystem: write: failed to truncate file")
 		}
-		fs.expireAfter(oldRuns, false)
 	}
 
 	if newSize == 0 {
@@ -518,6 +524,84 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode os.FileMo
 	// Always adjust the disk to account for cases where a partial copy occurs
 	// and there is some new content on the disk.
 	settle(n)
+	if err != nil {
+		return errors.Wrap(err, "server/filesystem: write: failed to write file")
+	}
+	return nil
+}
+
+// writeCounted is the rest of Write with system.skip_shared_extents on. The
+// old content is measured, emptied and given back under the usage lock, at the
+// size the file has then, and only if the new content fits. The file is then
+// given its new size at once and counted at that size, which is what a usage
+// walk counts for it from then on, so the space is held while the content
+// comes in. The content is written through the same counted path as any other
+// handle, and a short copy is cut back to what arrived.
+func (fs *Filesystem) writeCounted(root *os.Root, p string, f *os.File, r io.Reader, newSize int64, created bool) error {
+	fs.mu.Lock()
+	st, err := f.Stat()
+	if err != nil {
+		fs.mu.Unlock()
+		return errors.Wrap(err, "server/filesystem: write: failed to stat file handle")
+	}
+	live := st.Size()
+	// If the old content cannot be measured nothing is given back for it, and
+	// the usage is counted again once it is gone.
+	shared, runs, lookupErr := fs.sharedOf(f, live)
+	freed := live - shared
+	// A file that was removed after it was opened here has been given back by
+	// what removed it: emptying it gives nothing back again, and the usage is
+	// counted again when this write is done (see recountIfUnlinked).
+	gone := hasNoName(st)
+	if gone {
+		freed = 0
+	}
+	// Content that is no larger than what it replaces always fits.
+	var spaceErr error
+	if newSize > freed {
+		spaceErr = fs.HasSpaceFor(newSize - freed)
+	}
+	if err := spaceErr; err != nil {
+		fs.mu.Unlock()
+		if created && live == 0 {
+			_ = root.Remove(p)
+		}
+		return err
+	}
+	if live > 0 {
+		if err := f.Truncate(0); err != nil {
+			fs.mu.Unlock()
+			return errors.Wrap(err, "server/filesystem: write: failed to truncate file")
+		}
+		fs.quota.Add(-freed)
+		if lookupErr != nil {
+			fs.expireUsage()
+		} else {
+			fs.expireIfInside(runs)
+		}
+	}
+	if newSize > 0 {
+		if err := f.Truncate(newSize); err != nil {
+			fs.mu.Unlock()
+			return errors.Wrap(err, "server/filesystem: write: failed to size file")
+		}
+		fs.quota.Add(newSize)
+	}
+	fs.mu.Unlock()
+
+	qf := newQuotaFile(fs, f, newSize)
+	qf.unlinked = gone
+	defer qf.recountIfUnlinked()
+	if newSize == 0 {
+		return nil
+	}
+	n, err := io.Copy(qf, io.LimitReader(r, newSize))
+	if n < newSize {
+		// Less arrived than was announced: the file ends where the content ends.
+		if terr := qf.Truncate(n); terr != nil && err == nil {
+			err = terr
+		}
+	}
 	if err != nil {
 		return errors.Wrap(err, "server/filesystem: write: failed to write file")
 	}
@@ -632,6 +716,10 @@ func (fs *Filesystem) renameOver(tmp, target string) error {
 	}
 	fs.replaceMu.Lock()
 	defer fs.replaceMu.Unlock()
+	// With system.skip_shared_extents on, the replaced file is measured, replaced
+	// and given back under the usage lock, so that no other change to it comes
+	// in between.
+	defer fs.holdUsage()()
 
 	// Anything that cannot be opened as a regular file, including nothing at
 	// all, has no space to release.
@@ -645,10 +733,15 @@ func (fs *Filesystem) renameOver(tmp, target string) error {
 	if oerr == nil {
 		if ost, err := old.Stat(); err == nil {
 			if s, ok := ost.Sys().(*syscall.Stat_t); ok && s.Nlink == 0 {
-				// The handle is still open, so its extents can still be read.
-				shared, runs := fs.sharedOf(old, ost.Size())
-				fs.adjustDisk(-(ost.Size() - shared))
-				fs.expireAfter(runs, false)
+				if !fs.skipSharedExtents {
+					fs.adjustDisk(-ost.Size())
+					return nil
+				}
+				// The handle is still open, so its extents can still be read. If
+				// they cannot, nothing is given back and the usage is counted again.
+				shared, runs, lookupErr := fs.sharedOf(old, ost.Size())
+				fs.quota.Add(-(ost.Size() - shared))
+				fs.expire(runs, lookupErr != nil)
 			}
 		}
 	}
@@ -1120,6 +1213,11 @@ func (fs *Filesystem) Delete(p string) error {
 		return errors.New("server/filesystem: delete: cannot delete root directory")
 	}
 
+	// With system.skip_shared_extents on, what is removed is measured, removed
+	// and given back under the usage lock, so that no other change to it comes
+	// in between.
+	defer fs.holdUsage()()
+
 	st, err := root.Lstat(p)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1133,32 +1231,40 @@ func (fs *Filesystem) Delete(p string) error {
 	// removed directory stay counted: what removing them gives back depends on
 	// copies elsewhere in the server, so the usage is counted again afterwards.
 	var runs []sharedRun
+	// sure is false when something that is removed could not be measured:
+	// nothing is given back for it, so the usage is counted again as well.
+	var sure bool
 	if st.IsDir() {
-		size, runs, _ = fs.freedByDirectoryShared(p)
+		size, runs, sure, _ = fs.freedByDirectoryShared(p)
 	} else {
-		size, runs = fs.freedByFileRuns(root, p, st)
+		size, runs, sure = fs.freedByFileRuns(root, p, st)
 	}
-	recount := st.IsDir() && sharedMoreThanOnce(runs) > 0
+	recount := !sure || (st.IsDir() && sharedMoreThanOnce(runs) > 0)
 
 	if err := root.RemoveAll(p); err != nil {
 		// Part of the tree may have been removed before the error. Stop counting
 		// what is gone, so the server is not refused writes for space it has back.
 		var remaining int64
+		remainingSure := true
 		if st, serr := root.Lstat(p); serr == nil {
 			if st.IsDir() {
-				remaining, _ = fs.freedByDirectory(p)
+				remaining, _, remainingSure, _ = fs.freedByDirectoryShared(p)
 			} else {
-				remaining = fs.freedByFile(root, p, st)
+				remaining, _, remainingSure = fs.freedByFileRuns(root, p, st)
 			}
 		}
-		if remaining < size {
+		// What is left is only taken off what was there if it could be measured:
+		// otherwise nothing is given back and the usage is counted again.
+		if !remainingSure {
+			recount = true
+		} else if remaining < size {
 			fs.addDisk(remaining - size)
 		}
-		fs.expireAfter(runs, recount)
+		fs.expire(runs, recount)
 		return errors.Wrap(err, "server/filesystem: delete: failed to remove path")
 	}
 	fs.addDisk(-size)
-	fs.expireAfter(runs, recount)
+	fs.expire(runs, recount)
 
 	return nil
 }
