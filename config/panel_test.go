@@ -205,3 +205,19 @@ func TestPanelConfigurationCopiesSlices(t *testing.T) {
 		t.Fatalf("expected the original configuration to be unchanged, got %v", original)
 	}
 }
+
+// The address change command runs as the user running Wings, so the Panel must not be
+// able to set it.
+func TestPanelConfigurationCannotSetTheAddressChangeCommand(t *testing.T) {
+	c := newPanelTestConfig(t)
+	c.System.AddressChangeCommand = "/usr/local/bin/new-address"
+
+	for _, key := range []string{"system.address_change_command", "system.AddressChangeCommand"} {
+		if err := applyPanelJSON(t, c, nest(key, "/tmp/evil")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.System.AddressChangeCommand != "/usr/local/bin/new-address" {
+		t.Fatalf("the Panel changed the command to %q", c.System.AddressChangeCommand)
+	}
+}
