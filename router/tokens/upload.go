@@ -23,6 +23,9 @@ func (p *UploadPayload) GetPayload() *jwt.Payload {
 // return false. This allows us to use this JWT as a one-time token that
 // validates all of the request.
 func (p *UploadPayload) IsUniqueRequest() bool {
+	if p.UniqueId == "" {
+		return false
+	}
 	return getTokenStore().IsValidToken(p.UniqueId)
 }
 

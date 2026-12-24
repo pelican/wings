@@ -109,6 +109,13 @@ func (p *WebsocketPayload) GetServerUuid() string {
 // before Wings was booted, or because we have denied all tokens with the same JTI
 // occurring before a set time.
 func (p *WebsocketPayload) Denylisted() bool {
+	p.RLock()
+	defer p.RUnlock()
+
+	return p.denylistedLocked()
+}
+
+func (p *WebsocketPayload) denylistedLocked() bool {
 	return isDenylisted(&p.Payload, p.ServerUUID, p.UserUUID)
 }
 
@@ -119,7 +126,7 @@ func (p *WebsocketPayload) HasPermission(permission string) bool {
 
 	for _, k := range p.Permissions {
 		if k == permission || (!strings.HasPrefix(permission, "admin") && k == "*") {
-			return !p.Denylisted()
+			return !p.denylistedLocked()
 		}
 	}
 

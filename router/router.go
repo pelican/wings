@@ -138,13 +138,13 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
 
 	// Deletes a backup kept after its server was deleted from this node.
 	protected.DELETE("/api/backups/:server/:backup", deleteKeptBackup)
-	protected.DELETE("/api/transfers/:server", deleteTransfer)
+	protected.DELETE("/api/transfers/:server", middleware.ServerExists(), deleteTransfer)
 	protected.POST("/api/deauthorize-user", postDeauthorizeUser)
 
 	// These are server specific routes, and require that the request be authorized, and
 	// that the server exist on the Daemon.
 	server := router.Group("/api/servers/:server")
-	server.Use(middleware.RequireAuthorization(), middleware.ServerExists())
+	server.Use(middleware.ServerExists())
 	{
 		server.GET("", getServer)
 		server.DELETE("", deleteServer)

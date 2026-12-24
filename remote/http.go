@@ -21,6 +21,13 @@ import (
 	"github.com/pelican/wings/system"
 )
 
+var criticalHeaders = map[string]bool{
+	"Authorization": true,
+	"User-Agent":    true,
+	"Accept":        true,
+	"Content-Type":  true,
+}
+
 type Client interface {
 	GetBackupRemoteUploadURLs(ctx context.Context, backup string, size int64) (BackupRemoteUploadResponse, error)
 	GetInstallationScript(ctx context.Context, uuid string) (InstallationScript, error)
@@ -140,14 +147,8 @@ func (c *client) requestOnce(ctx context.Context, method, path string, body io.R
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s.%s", tokenId, token))
 	
 	// Apply custom headers, but prevent overriding critical headers
-	criticalHeaders := map[string]bool{
-		"Authorization": true,
-		"User-Agent":    true,
-		"Accept":        true,
-		"Content-Type":  true,
-	}
 	for key, value := range c.customHeaders {
-		if !criticalHeaders[key] {
+		if !criticalHeaders[http.CanonicalHeaderKey(key)] {
 			req.Header.Set(key, value)
 		}
 	}

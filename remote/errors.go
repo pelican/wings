@@ -54,6 +54,9 @@ func (re *RequestError) Error() string {
 
 // StatusCode returns the status code of the response.
 func (re *RequestError) StatusCode() int {
+	if re.response == nil {
+		return 0
+	}
 	return re.response.StatusCode
 }
 
