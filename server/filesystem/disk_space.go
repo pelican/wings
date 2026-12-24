@@ -4,7 +4,6 @@ package filesystem
 
 import (
 	fs2 "io/fs"
-	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -245,7 +244,7 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 	dir = normalize(dir)
 
 	var size int64
-	var links []uint64
+	links := make(map[uint64]struct{})
 
 	err = fs2.WalkDir(rootDirFS{root}, dir, func(_ string, d fs2.DirEntry, err error) error {
 		if err != nil {
@@ -271,10 +270,10 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 
 		if s, ok := st.Sys().(*syscall.Stat_t); ok && s.Nlink > 1 {
 			// Hard links have the same inode number, don't add them more than once.
-			if slices.Contains(links, s.Ino) {
+			if _, seen := links[s.Ino]; seen {
 				return nil
 			}
-			links = append(links, s.Ino)
+			links[s.Ino] = struct{}{}
 		}
 
 		size += st.Size()
