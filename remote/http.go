@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pelican/wings/internal/models"
@@ -49,6 +50,7 @@ type Client interface {
 type client struct {
 	httpClient  *http.Client
 	ipv4Client  func() *http.Client
+	ipv4SeenAt  atomic.Int64
 	baseUrl     string
 	mu          sync.RWMutex
 	tokenId     string

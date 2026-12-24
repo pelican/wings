@@ -95,10 +95,11 @@ func Scheduler(ctx context.Context, m *server.Manager) (gocron.Scheduler, error)
 		heartbeat := heartbeatCron{
 			client:  m.Client(),
 			command: config.Get().System.AddressChangeCommand,
+			now:     time.Now,
 		}
 		_, err = s.NewJob(
 			gocron.DurationJob(time.Duration(seconds)*time.Second),
-			gocron.NewTask(func() { heartbeat.Run(ctx, time.Now()) }),
+			gocron.NewTask(func() { heartbeat.Run(ctx) }),
 			gocron.WithStartAt(gocron.WithStartImmediately()),
 			// The address change command can take longer than the interval.
 			gocron.WithSingletonMode(gocron.LimitModeReschedule),

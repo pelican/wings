@@ -2,9 +2,11 @@ package cron
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/apex/log"
@@ -16,8 +18,13 @@ const (
 	// unsupportedRetry is how long to wait before trying again when the Panel is too
 	// old to know about heartbeats.
 	unsupportedRetry = time.Hour
+)
+
+var (
 	// addressCommandTimeout is how long the address change command may take.
 	addressCommandTimeout = 5 * time.Minute
+	// commandWaitDelay is how long to wait for its output after it exited.
+	commandWaitDelay = 10 * time.Second
 )
 
 // addressCommandRetries is how long to wait after each failure of the address change
@@ -29,6 +36,7 @@ type heartbeatCron struct {
 	client remote.Client
 	// command is the program to run with the address of this node when it changes.
 	command string
+	now     func() time.Time
 
 	// pausedUntil is set while the Panel does not support heartbeats.
 	pausedUntil time.Time
@@ -45,16 +53,16 @@ type heartbeatCron struct {
 
 // Run sends a heartbeat to the Panel, and runs the address change command if the Panel
 // saw a different address than before.
-func (hc *heartbeatCron) Run(ctx context.Context, now time.Time) {
+func (hc *heartbeatCron) Run(ctx context.Context) {
 	l := log.WithFields(log.Fields{"subsystem": "cron", "cron": "heartbeat"})
-	if now.Before(hc.pausedUntil) {
+	if hc.now().Before(hc.pausedUntil) {
 		return
 	}
 
 	address, err := hc.client.SendHeartbeat(ctx)
 	if err != nil {
 		if rerr := remote.AsRequestError(err); rerr != nil && rerr.StatusCode() == http.StatusNotFound {
-			hc.pausedUntil = now.Add(unsupportedRetry)
+			hc.pausedUntil = hc.now().Add(unsupportedRetry)
 			l.Debug("the Panel does not support heartbeats, trying again later")
 			return
 		}
@@ -73,7 +81,7 @@ func (hc *heartbeatCron) Run(ctx context.Context, now time.Time) {
 		l.WithFields(log.Fields{"address": address, "previous": hc.address}).Info("the Panel sees this node at a new address")
 		hc.address, hc.done, hc.failures, hc.retryAt = address, false, 0, time.Time{}
 	}
-	if hc.command == "" || hc.done || now.Before(hc.retryAt) {
+	if hc.command == "" || hc.done || hc.now().Before(hc.retryAt) {
 		return
 	}
 
@@ -82,12 +90,17 @@ func (hc *heartbeatCron) Run(ctx context.Context, now time.Time) {
 	cmdCtx, cancel := context.WithTimeout(ctx, addressCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, hc.command, address)
-	// Don't wait forever for a child process that keeps the output open.
-	cmd.WaitDelay = 10 * time.Second
-	if out, err := cmd.CombinedOutput(); err != nil {
+	// The command gets its own process group, so that a timeout also stops the processes
+	// it started. They would otherwise still be running when the command is retried.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	// Don't wait forever for a child process that keeps the output open. If the command
+	// itself succeeded, that is reported as ErrWaitDelay.
+	cmd.WaitDelay = commandWaitDelay
+	if out, err := cmd.CombinedOutput(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		wait := addressCommandRetries[min(hc.failures, len(addressCommandRetries)-1)]
 		hc.failures++
-		hc.retryAt = now.Add(wait)
+		hc.retryAt = hc.now().Add(wait)
 		l.WithFields(log.Fields{"error": err, "output": lastBytes(out, 2048), "retry_in": wait.String()}).Error("the address change command failed")
 		return
 	}

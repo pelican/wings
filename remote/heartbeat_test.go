@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -62,7 +63,18 @@ func TestSendHeartbeatFallsBackToIPv6(t *testing.T) {
 	s.Start()
 	defer s.Close()
 
-	ip, err := New(s.URL).SendHeartbeat(context.Background())
+	c := New(s.URL).(*client)
+	ip, err := c.SendHeartbeat(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "2001:db8::1", ip)
+
+	// An outage right after IPv4 worked does not make the node change address.
+	c.ipv4SeenAt.Store(time.Now().Unix())
+	_, err = c.SendHeartbeat(context.Background())
+	require.Error(t, err)
+
+	c.ipv4SeenAt.Store(time.Now().Add(-ipv4Grace - 2*time.Second).Unix())
+	ip, err = c.SendHeartbeat(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "2001:db8::1", ip)
 }
