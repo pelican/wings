@@ -130,6 +130,49 @@ func TestCertificateIsKeptWhenTheNewOneIsUnusable(t *testing.T) {
 	require.NotSame(t, first, cert)
 }
 
+// A failure can clear up without a change to the modification time or size of the files,
+// such as when their permissions are corrected, so they are read again after a while.
+func TestCertificateIsReadAgainAfterAFailure(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	certFile, keyFile := writeCertificate(t, dir, "first", now)
+	reloader, err := newCertificateReloader(certFile, keyFile)
+	require.NoError(t, err)
+	first, err := reloader.GetCertificate(nil)
+	require.NoError(t, err)
+
+	later := now.Add(time.Minute)
+	writeCertificate(t, dir, "second", later)
+	data, err := os.ReadFile(certFile)
+	require.NoError(t, err)
+	writeFile(t, certFile, make([]byte, len(data)), later)
+	cert, err := reloader.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Same(t, first, cert)
+
+	writeFile(t, certFile, data, later)
+	cert, err = reloader.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Same(t, first, cert, "expected no new attempt right after the failure")
+
+	reloader.failedAt = reloader.failedAt.Add(-certificateRetryInterval)
+	cert, err = reloader.GetCertificate(nil)
+	require.NoError(t, err)
+	require.NotSame(t, first, cert)
+}
+
+// While one connection checks the files, others get the current certificate right away.
+func TestCertificateIsServedWhileTheFilesAreChecked(t *testing.T) {
+	certFile, keyFile := writeCertificate(t, t.TempDir(), "first", time.Now())
+	reloader, err := newCertificateReloader(certFile, keyFile)
+	require.NoError(t, err)
+
+	reloader.mu.Lock()
+	defer reloader.mu.Unlock()
+	cert, err := reloader.GetCertificate(nil)
+	require.NoError(t, err)
+	require.NotNil(t, cert)
+}
+
 // Wings can not serve HTTPS without a certificate, so starting without one fails.
 func TestCertificateIsRequiredToStart(t *testing.T) {
 	_, err := newCertificateReloader(filepath.Join(t.TempDir(), "missing.pem"), filepath.Join(t.TempDir(), "missing.key"))
