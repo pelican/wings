@@ -311,7 +311,7 @@ func (fs *Filesystem) walkUsage(dir string) (usageWalk, error) {
 	dir = normalize(dir)
 
 	var size int64
-	var links []uint64
+	links := make(map[uint64]struct{})
 	// The shared runs left out of size, by where they sit on the disk. See
 	// sharedMoreThanOnce.
 	var runs []sharedRun
@@ -341,10 +341,10 @@ func (fs *Filesystem) walkUsage(dir string) (usageWalk, error) {
 
 		if s, ok := st.Sys().(*syscall.Stat_t); ok && s.Nlink > 1 {
 			// Hard links have the same inode number, don't add them more than once.
-			if slices.Contains(links, s.Ino) {
+			if _, seen := links[s.Ino]; seen {
 				return nil
 			}
-			links = append(links, s.Ino)
+			links[s.Ino] = struct{}{}
 		}
 
 		n, ok := fs.chargedSizeRuns(root, p, st.Size(), &runs)

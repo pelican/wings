@@ -32,9 +32,9 @@ type quotaFile struct {
 	fs   *Filesystem
 	mu   sync.Mutex
 	size int64
-	// appends is set for a file opened with O_APPEND: its writes land at the end
+	// append is set for a file opened with O_APPEND: its writes land at the end
 	// of the file whatever the offset says.
-	appends bool
+	append bool
 	// key is the file this handle has open, with the key on (see openFile).
 	key     fileKey
 	tracked bool
@@ -80,8 +80,8 @@ func hasNoName(st os.FileInfo) bool {
 	return ok && s.Nlink == 0
 }
 
-func newQuotaFile(fs *Filesystem, file *os.File, size int64) *quotaFile {
-	f := &quotaFile{File: file, fs: fs, size: size}
+func newQuotaFile(fs *Filesystem, file *os.File, size int64, appendMode bool) *quotaFile {
+	f := &quotaFile{File: file, fs: fs, size: size, append: appendMode}
 	if !fs.skipSharedExtents {
 		return f
 	}
@@ -158,9 +158,15 @@ func (f *quotaFile) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	off, err := f.File.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return 0, err
+	var off int64
+	if f.append {
+		off = f.size
+	} else {
+		var err error
+		off, err = f.File.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	return f.writeAtLocked(p, off, func() (int, error) {
@@ -169,6 +175,9 @@ func (f *quotaFile) Write(p []byte) (int, error) {
 }
 
 func (f *quotaFile) WriteAt(p []byte, off int64) (int, error) {
+	if f.append {
+		return f.Write(p)
+	}
 	if off < 0 || len(p) == 0 {
 		return f.File.WriteAt(p, off)
 	}
@@ -248,7 +257,7 @@ func (f *quotaFile) writeCounted(p []byte, off int64, write func() (int, error))
 	}
 	live := st.Size()
 	start := off
-	if f.appends {
+	if f.append {
 		start = live
 	}
 	end, ok := quotaWriteEnd(start, len(p))

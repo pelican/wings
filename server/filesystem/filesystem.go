@@ -264,35 +264,61 @@ func (fs *Filesystem) Touch(p string, flag int, mode os.FileMode) (File, error) 
 	if err != nil {
 		return nil, err
 	}
+	if fs.skipSharedExtents {
+		return fs.touchCounted(f, flag)
+	}
+	if flag&os.O_TRUNC != 0 {
+		fs.replaceMu.Lock()
+		st, err := f.Stat()
+		if err != nil {
+			fs.replaceMu.Unlock()
+			_ = f.Close()
+			return nil, errors.Wrap(err, "server/filesystem: touch: failed to stat file handle")
+		}
+		currentSize := st.Size()
+		if currentSize > 0 {
+			if err := f.Truncate(0); err != nil {
+				fs.replaceMu.Unlock()
+				_ = f.Close()
+				return nil, errors.Wrap(err, "server/filesystem: touch: failed to truncate file")
+			}
+			// Truncating changes the file in place, which frees its space even when it
+			// has other hard links.
+			fs.addDisk(-currentSize)
+			currentSize = 0
+		}
+		fs.replaceMu.Unlock()
+		return newQuotaFile(fs, f, currentSize, flag&os.O_APPEND != 0), nil
+	}
+
 	st, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
 		return nil, errors.Wrap(err, "server/filesystem: touch: failed to stat file handle")
 	}
-	currentSize := st.Size()
+	return newQuotaFile(fs, f, st.Size(), flag&os.O_APPEND != 0), nil
+}
 
-	if fs.skipSharedExtents {
-		qf := newQuotaFile(fs, f, currentSize)
-		qf.appends = flag&os.O_APPEND != 0
-		if flag&os.O_TRUNC != 0 && currentSize > 0 {
-			if err := fs.emptyCounted(qf); err != nil {
-				_ = qf.Close()
-				return nil, errors.Wrap(err, "server/filesystem: touch: failed to truncate file")
-			}
-		}
-		return qf, nil
+// touchCounted finishes Touch with system.skip_shared_extents on.
+func (fs *Filesystem) touchCounted(f *os.File, flag int) (File, error) {
+	truncate := flag&os.O_TRUNC != 0
+	if truncate {
+		fs.replaceMu.Lock()
+		defer fs.replaceMu.Unlock()
 	}
-	if flag&os.O_TRUNC != 0 && currentSize > 0 {
-		if err := f.Truncate(0); err != nil {
-			_ = f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, errors.Wrap(err, "server/filesystem: touch: failed to stat file handle")
+	}
+	qf := newQuotaFile(fs, f, st.Size(), flag&os.O_APPEND != 0)
+	if truncate && st.Size() > 0 {
+		if err := fs.emptyCounted(qf); err != nil {
+			_ = qf.Close()
 			return nil, errors.Wrap(err, "server/filesystem: touch: failed to truncate file")
 		}
-		// Truncating changes the file in place, which frees its space even when it
-		// has other hard links.
-		fs.addDisk(-currentSize)
-		currentSize = 0
 	}
-	return newQuotaFile(fs, f, currentSize), nil
+	return qf, nil
 }
 
 // emptyCounted empties an open file and gives back what the usage walk
@@ -575,7 +601,7 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode os.FileMo
 // the content ends, as upstream's does, and what was counted for content that
 // did not arrive is given back.
 func (fs *Filesystem) writeCounted(root *os.Root, p string, f *os.File, r io.Reader, newSize int64, created bool) error {
-	qf := newQuotaFile(fs, f, 0)
+	qf := newQuotaFile(fs, f, 0, false)
 	// The caller closes f; this handle only has to stop being counted as open.
 	defer qf.release()
 
@@ -726,7 +752,7 @@ func (fs *Filesystem) replaceFile(p string, r io.Reader, limit int64) (int64, er
 	// The mode is applied after creation so the umask does not change it.
 	_ = f.Chmod(mode)
 	ino := fileIno(f)
-	qf := newQuotaFile(fs, f, 0)
+	qf := newQuotaFile(fs, f, 0, false)
 	src := r
 	if limit >= 0 {
 		src = io.LimitReader(r, limit+1)
@@ -1060,7 +1086,7 @@ func (fs *Filesystem) Copy(p string) error {
 			return err
 		}
 		ino := fileIno(f)
-		qf := newQuotaFile(fs, f, 0)
+		qf := newQuotaFile(fs, f, 0, false)
 		_, err = io.Copy(qf, io.LimitReader(source, s.Size()))
 		if cerr := qf.Close(); err == nil {
 			err = cerr
