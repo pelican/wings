@@ -190,10 +190,20 @@ func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, t
 		// Check the whole archive can be read before deleting anything, so that a
 		// corrupt or incomplete backup leaves the server's files in place.
 		var cleanup func()
-		if source, cleanup, err = s.verifyRestoreArchive(b, reader); err != nil {
+		var restoredSize int64
+		if source, cleanup, restoredSize, err = s.verifyRestoreArchive(b, reader); err != nil {
 			return err
 		}
 		defer cleanup()
+
+		// With system.skip_shared_extents on, the server's files can fit its limit
+		// because some of them are shared with files outside it. A backup holds
+		// plain copies, which count in full once restored: check they fit before
+		// anything is deleted, so that a restore that cannot finish leaves the
+		// server's files in place.
+		if fsys := s.Filesystem(); fsys.SkipsSharedExtents() && fsys.MaxDisk() > 0 && restoredSize > fsys.MaxDisk() {
+			return errors.Errorf("server/backup: restore: the backup needs %d bytes once restored, more than the server's disk limit of %d bytes; server files were not deleted", restoredSize, fsys.MaxDisk())
+		}
 
 		s.Log().Info("deleting server files before restoring backup")
 		if err = s.Filesystem().TruncateRootDirectory(); err != nil {
@@ -286,7 +296,8 @@ func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, t
 // be read once, so it is saved to a temporary file in the backup directory
 // first, and that file is returned to restore from. The returned function
 // closes the file, removing it if it is temporary, and must always be called.
-func (s *Server) verifyRestoreArchive(b backup.BackupInterface, reader io.Reader) (io.Reader, func(), error) {
+// The size returned is that of the regular files the backup restores.
+func (s *Server) verifyRestoreArchive(b backup.BackupInterface, reader io.Reader) (io.Reader, func(), int64, error) {
 	noop := func() {}
 	var source io.Reader = reader
 	var spool *os.File
@@ -294,7 +305,7 @@ func (s *Server) verifyRestoreArchive(b backup.BackupInterface, reader io.Reader
 	if local, ok := b.(*backup.LocalBackup); ok && reader == nil {
 		f, err := local.Open()
 		if err != nil {
-			return nil, noop, errors.Wrap(err, "server/backup: restore: failed to open backup")
+			return nil, noop, 0, errors.Wrap(err, "server/backup: restore: failed to open backup")
 		}
 		cleanup = func() { _ = f.Close() }
 		spool = f
@@ -302,7 +313,7 @@ func (s *Server) verifyRestoreArchive(b backup.BackupInterface, reader io.Reader
 	} else if reader != nil {
 		f, err := os.CreateTemp(config.Get().System.BackupDirectory, ".restore-*.tmp")
 		if err != nil {
-			return nil, noop, errors.Wrap(err, "server/backup: restore: failed to create temporary file for backup")
+			return nil, noop, 0, errors.Wrap(err, "server/backup: restore: failed to create temporary file for backup")
 		}
 		cleanup = func() {
 			_ = f.Close()
@@ -311,32 +322,36 @@ func (s *Server) verifyRestoreArchive(b backup.BackupInterface, reader io.Reader
 		s.Log().Info("downloading backup to verify it before deleting server files")
 		if _, err := io.Copy(f, reader); err != nil {
 			cleanup()
-			return nil, noop, errors.Wrap(err, "server/backup: restore: failed to download backup")
+			return nil, noop, 0, errors.Wrap(err, "server/backup: restore: failed to download backup")
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			cleanup()
-			return nil, noop, errors.WithStack(err)
+			return nil, noop, 0, errors.WithStack(err)
 		}
 		spool = f
 		source = f
 	}
 
 	s.Log().Info("verifying backup archive before deleting server files")
-	err := b.Restore(s.Context(), source, func(_ string, _ fs.FileInfo, r io.ReadCloser) error {
+	var size int64
+	err := b.Restore(s.Context(), source, func(_ string, info fs.FileInfo, r io.ReadCloser) error {
 		defer r.Close()
+		if info.Mode().IsRegular() && !backup.IsPelicanConfigEntry(info) {
+			size += info.Size()
+		}
 		_, err := io.Copy(io.Discard, r)
 		return err
 	})
 	if err != nil {
 		cleanup()
-		return nil, noop, errors.WrapIf(err, "server/backup: restore: backup archive is invalid, server files were not deleted")
+		return nil, noop, 0, errors.WrapIf(err, "server/backup: restore: backup archive is invalid, server files were not deleted")
 	}
 
 	if spool != nil {
 		if _, err := spool.Seek(0, io.SeekStart); err != nil {
 			cleanup()
-			return nil, noop, errors.WithStack(err)
+			return nil, noop, 0, errors.WithStack(err)
 		}
 	}
-	return source, cleanup, nil
+	return source, cleanup, size, nil
 }
