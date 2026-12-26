@@ -292,6 +292,9 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, section *
 		// Get the ETag from the uploaded part, this should be sent with the
 		// CompleteMultipartUpload request.
 		etag = res.Header.Get("ETag")
+		if etag == "" {
+			return backoff.Permanent(errors.New("backup: S3 part upload response is missing an ETag"))
+		}
 
 		return nil
 	}, fu.backoff(ctx))
