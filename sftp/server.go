@@ -187,6 +187,29 @@ func configuredLimits(cfg config.SftpConfiguration) connectionLimits {
 	return limits
 }
 
+// serverAlgorithms returns the key exchanges, ciphers and MACs the SFTP server
+// offers. Clients that support the hybrid post-quantum mlkem768x25519-sha256,
+// the default since OpenSSH 10.0, use it; the classical key exchanges stay for
+// older clients.
+func serverAlgorithms() ssh.Config {
+	return ssh.Config{
+		KeyExchanges: []string{
+			"mlkem768x25519-sha256",
+			"curve25519-sha256", "curve25519-sha256@libssh.org",
+			"ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
+			"diffie-hellman-group14-sha256",
+		},
+		Ciphers: []string{
+			"aes128-gcm@openssh.com",
+			"chacha20-poly1305@openssh.com",
+			"aes128-ctr", "aes192-ctr", "aes256-ctr",
+		},
+		MACs: []string{
+			"hmac-sha2-256-etm@openssh.com", "hmac-sha2-256",
+		},
+	}
+}
+
 // Run starts the SFTP server and add a persistent listener to handle inbound
 // SFTP connections. This will automatically generate an ED25519 key if one does
 // not already exist on the system for host key verification purposes.
@@ -208,21 +231,7 @@ func (c *SFTPServer) Run() error {
 	}
 
 	conf := &ssh.ServerConfig{
-		Config: ssh.Config{
-			KeyExchanges: []string{
-				"curve25519-sha256", "curve25519-sha256@libssh.org",
-				"ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
-				"diffie-hellman-group14-sha256",
-			},
-			Ciphers: []string{
-				"aes128-gcm@openssh.com",
-				"chacha20-poly1305@openssh.com",
-				"aes128-ctr", "aes192-ctr", "aes256-ctr",
-			},
-			MACs: []string{
-				"hmac-sha2-256-etm@openssh.com", "hmac-sha2-256",
-			},
-		},
+		Config:       serverAlgorithms(),
 		NoClientAuth: false,
 		MaxAuthTries: 6,
 		PasswordCallback: func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
