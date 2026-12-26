@@ -13,6 +13,7 @@ import (
 	"github.com/apex/log"
 	"github.com/parkervcp/fsquota"
 	"github.com/pelican/wings/config"
+	"golang.org/x/sys/unix"
 )
 
 var exfs struct {
@@ -44,6 +45,12 @@ var (
 // setQuota sets the quota in bytes for the specified server uuid
 // A limit of 0 is treated as unlimited by xfs and ext4
 func (q exfsProject) setQuota(byteLimit uint64) (err error) {
+	// A replacement directory does not inherit the original directory's
+	// project ID or flags. Restore them without registering the project again.
+	if err := q.enableEXFSQuota(); err != nil {
+		return err
+	}
+
 	serverDirPath := filepath.Join(q.BasePath, q.Name)
 	log.WithFields(log.Fields{"server_path": serverDirPath, "limit_bytes": byteLimit}).Debug("setting quota")
 	serverProject, err := fsquota.LookupProject(q.Name)
@@ -82,7 +89,7 @@ func (q exfsProject) getQuota() (bytesUsed int64, err error) {
 
 // enableEXFSQuota enables quotas on a specified directory
 func (q exfsProject) enableEXFSQuota() (err error) {
-	serverDir, err := os.Open(filepath.Join(q.BasePath, q.Name))
+	serverDir, err := os.OpenFile(filepath.Join(q.BasePath, q.Name), os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
