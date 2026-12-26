@@ -62,12 +62,30 @@ func (q exfsProject) setQuota(byteLimit uint64) (err error) {
 
 	limits.Bytes.SetHard(byteLimit)
 
-	if _, err = fsquota.SetProjectQuota(serverDirPath, serverProject, limits); err != nil {
-		return
+	if _, err := fsquota.SetProjectQuota(serverDirPath, serverProject, limits); err != nil {
+		return verifyProjectLimit(err, byteLimit, func() (*fsquota.Info, error) {
+			return fsquota.GetProjectInfo(serverDirPath, serverProject)
+		})
 	}
 
 	log.WithField("server_path", serverDirPath).Debug("quota set")
 	return
+}
+
+// fsquota d13427a reads a user quota after writing a project quota (#239).
+// Only accept a missing user quota if the project's limits are already correct.
+func verifyProjectLimit(setErr error, byteLimit uint64, read func() (*fsquota.Info, error)) error {
+	var call *os.SyscallError
+	if !errors.As(setErr, &call) || call.Syscall != "quotactl" ||
+		(call.Err != unix.ESRCH && call.Err != unix.ENOENT) {
+		return setErr
+	}
+
+	info, err := read()
+	if err != nil || info.Bytes.GetHard() != byteLimit || info.Bytes.GetSoft() != 0 {
+		return setErr
+	}
+	return nil
 }
 
 // getQuota gets the specified quotas and usage of a specified server uuid
