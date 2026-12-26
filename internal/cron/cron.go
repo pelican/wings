@@ -90,5 +90,24 @@ func Scheduler(ctx context.Context, m *server.Manager) (gocron.Scheduler, error)
 		return nil, errors.Wrap(err, "cron: failed to create sftp job")
 	}
 
+	// Heartbeat job
+	if seconds := config.Get().System.HeartbeatInterval; seconds > 0 {
+		heartbeat := heartbeatCron{
+			client:  m.Client(),
+			command: config.Get().System.AddressChangeCommand,
+			now:     time.Now,
+		}
+		_, err = s.NewJob(
+			gocron.DurationJob(time.Duration(seconds)*time.Second),
+			gocron.NewTask(func() { heartbeat.Run(ctx) }),
+			gocron.WithStartAt(gocron.WithStartImmediately()),
+			// The address change command can take longer than the interval.
+			gocron.WithSingletonMode(gocron.LimitModeReschedule),
+		)
+		if err != nil {
+			return nil, errors.Wrap(err, "cron: failed to create heartbeat job")
+		}
+	}
+
 	return s, nil
 }

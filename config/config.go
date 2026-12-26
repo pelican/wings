@@ -253,6 +253,18 @@ type SystemConfiguration struct {
 	// ActivitySendCount is the number of activity events to send per batch.
 	ActivitySendCount int `default:"100" yaml:"activity_send_count"`
 
+	// HeartbeatInterval is the number of seconds between two heartbeats sent to the Panel. They
+	// let the Panel know that this node is running and which IP address it connects from. Set
+	// to 0 to send none.
+	HeartbeatInterval int `default:"60" yaml:"heartbeat_interval"`
+
+	// AddressChangeCommand is the path of a program to run with this machine's public IP address
+	// as its only argument, for example to request a certificate for it. It runs after Wings
+	// starts and whenever the Panel sees this node connect from another address, so it has to be
+	// safe to run again for the same one. It is only read from this file and can not be set by
+	// the Panel, since it runs as the user running Wings.
+	AddressChangeCommand string `json:"-" yaml:"address_change_command"`
+
 	// If set to true, file permissions for a server will be checked when the process is
 	// booted. This can cause boot delays if the server has a large amount of files. In most
 	// cases disabling this should not have any major impact unless external processes are

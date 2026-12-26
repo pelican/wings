@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pelican/wings/internal/models"
@@ -42,11 +43,14 @@ type Client interface {
 	ValidateSftpCredentials(ctx context.Context, request SftpAuthRequest) (SftpAuthResponse, error)
 	SendActivityLogs(ctx context.Context, activity []models.Activity) error
 	PushServerStateChange(ctx context.Context, sid string, stateChange ServerStateChange) error
+	SendHeartbeat(ctx context.Context) (string, error)
 	SetCredentials(id, token string)
 }
 
 type client struct {
 	httpClient  *http.Client
+	ipv4Client  func() *http.Client
+	ipv4SeenAt  atomic.Int64
 	baseUrl     string
 	mu          sync.RWMutex
 	tokenId     string
@@ -68,6 +72,7 @@ func New(base string, opts ...ClientOption) Client {
 	for _, opt := range opts {
 		opt(&c)
 	}
+	c.ipv4Client = sync.OnceValue(func() *http.Client { return ipv4Only(c.httpClient) })
 	return &c
 }
 
@@ -135,6 +140,11 @@ func (c *client) Post(ctx context.Context, path string, data interface{}) (*Resp
 // over this method when possible. It appends the path to the endpoint of the
 // client and adds the authentication token to the request.
 func (c *client) requestOnce(ctx context.Context, method, path string, body io.Reader, opts ...func(r *http.Request)) (*Response, error) {
+	return c.requestOnceWith(c.httpClient, ctx, method, path, body, opts...)
+}
+
+// requestOnceWith is requestOnce using a specific HTTP client.
+func (c *client) requestOnceWith(httpClient *http.Client, ctx context.Context, method, path string, body io.Reader, opts ...func(r *http.Request)) (*Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.baseUrl+path, body)
 	if err != nil {
 		return nil, err
@@ -160,7 +170,7 @@ func (c *client) requestOnce(ctx context.Context, method, path string, body io.R
 
 	debugLogRequest(req)
 
-	res, err := c.httpClient.Do(req)
+	res, err := httpClient.Do(req)
 	return &Response{res}, err
 }
 
