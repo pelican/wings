@@ -91,6 +91,10 @@ func setXAttr(f *os.File, projectID int, attr uint32) (err error) {
 		return err
 	}
 
+	if fxattr.ProjectID == uint32(projectID) && fxattr.XFlags&attr == attr {
+		return nil
+	}
+
 	fxattr.XFlags |= attr
 	fxattr.ProjectID = uint32(projectID)
 

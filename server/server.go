@@ -292,6 +292,11 @@ func (s *Server) Sync() error {
 	// Update the disk space limits for the server whenever the configuration for
 	// it changes.
 	if config.Get().System.Quotas.Enabled {
+		// Reinstall syncs before the installer creates the server directory.
+		// The quota lookup needs that directory to resolve its device.
+		if _, err := s.EnsureDataDirectoryExists(); err != nil {
+			return err
+		}
 		if err = quotas.SetQuota(s.DiskSpace(), s.ID()); err != nil {
 			return err
 		}
