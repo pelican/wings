@@ -112,10 +112,10 @@ func checkSymlinkedParent(root *os.Root, dir string) error {
 			return nil
 		}
 		if err != nil {
-			return errors.Wrap(err, "server/filesystem: restore symlink: failed to stat parent directory")
+			return errors.Wrap(err, "server/filesystem: failed to stat directory component")
 		}
 		if st.Mode()&os.ModeSymlink != 0 {
-			return errors.New("server/filesystem: restore symlink: cannot create a symlink inside a symlinked directory")
+			return errors.New("server/filesystem: refusing to traverse a symlinked directory")
 		}
 	}
 	return nil

@@ -332,3 +332,80 @@ func TestIsUnlinked(t *testing.T) {
 		t.Error("a removed folder that is still open is not reported as unlinked")
 	}
 }
+
+// A transfer must write the files inside a read-only directory before
+// restoring its mode. Empty directories need their own modes too.
+func TestExtractStreamUnsafePreservesDirectoryModes(t *testing.T) {
+	src, dst := NewFs(), NewFs()
+	defer src.reset()
+	defer dst.reset()
+	for _, fs := range []*testFs{src, dst} {
+		defer os.Chmod(filepath.Join(fs.rootPath, "ro"), 0o755)
+	}
+
+	if err := src.CreateDirectory("ro/empty", "/"); err != nil {
+		t.Fatal(err)
+	}
+	src.write("ro/inside.txt", []byte("inside"))
+	if err := src.Chmod("ro/empty", 0o700|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Chmod("ro", 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := src.NewArchive(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := a.Stream(t.Context(), &buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.ExtractStreamUnsafe(t.Context(), "/", &buf); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst.rootPath, "ro/inside.txt")); err != nil || string(b) != "inside" {
+		t.Fatalf("transferred file = %q, %v", b, err)
+	}
+	for name, want := range map[string]os.FileMode{"ro": 0o555, "ro/empty": 0o700 | os.ModeSticky} {
+		st, err := os.Stat(filepath.Join(dst.rootPath, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := st.Mode() & (os.ModePerm | os.ModeSticky); got != want {
+			t.Errorf("%s mode = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestExtractStreamUnsafeRejectsSymlinkAsDirectory(t *testing.T) {
+	fs := NewFs()
+	defer fs.reset()
+	if err := fs.Mkdir("target", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fs.symlink("target", "alias")
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "alias/", Typeflag: tar.TypeDir, Mode: 0o755}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.ExtractStreamUnsafe(t.Context(), "/", &buf); err == nil {
+		t.Fatal("expected a directory entry at a symlink to be refused")
+	}
+	st, err := os.Stat(filepath.Join(fs.rootPath, "target"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o700 {
+		t.Fatalf("symlink target mode changed to %v", st.Mode())
+	}
+}
