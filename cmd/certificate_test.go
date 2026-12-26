@@ -26,13 +26,18 @@ import (
 // depend on the resolution of the filesystem's timestamps.
 func writeCertificate(t *testing.T, dir, name string, modTime time.Time) (string, string) {
 	t.Helper()
+	return writeCertificateValid(t, dir, name, modTime, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+}
+
+func writeCertificateValid(t *testing.T, dir, name string, modTime, notBefore, notAfter time.Time) (string, string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: name},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	require.NoError(t, err)
@@ -158,6 +163,38 @@ func TestCertificateIsReadAgainAfterAFailure(t *testing.T) {
 	cert, err = reloader.GetCertificate(nil)
 	require.NoError(t, err)
 	require.NotSame(t, first, cert)
+}
+
+// A certificate that is expired or not valid yet does not replace one that is valid, but
+// replaces one that is not valid either.
+func TestCertificateDatesAreChecked(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	certFile, keyFile := writeCertificate(t, dir, "valid", now)
+	reloader, err := newCertificateReloader(certFile, keyFile)
+	require.NoError(t, err)
+	served := func() string {
+		t.Helper()
+		cert, err := reloader.GetCertificate(nil)
+		require.NoError(t, err)
+		return cert.Leaf.Subject.CommonName
+	}
+
+	writeCertificateValid(t, dir, "expired", now.Add(time.Minute), now.Add(-2*time.Hour), now.Add(-time.Hour))
+	require.Equal(t, "valid", served())
+	writeCertificateValid(t, dir, "future", now.Add(2*time.Minute), now.Add(time.Hour), now.Add(2*time.Hour))
+	require.Equal(t, "valid", served())
+
+	// A valid one is used even if it expires sooner, such as after a switch to
+	// certificates with a shorter lifetime.
+	writeCertificateValid(t, dir, "shorter", now.Add(3*time.Minute), now.Add(-2*time.Hour), now.Add(30*time.Minute))
+	require.Equal(t, "shorter", served())
+
+	other := t.TempDir()
+	certFile, keyFile = writeCertificateValid(t, other, "expired", now, now.Add(-2*time.Hour), now.Add(-time.Hour))
+	reloader, err = newCertificateReloader(certFile, keyFile)
+	require.NoError(t, err)
+	writeCertificateValid(t, other, "also expired", now.Add(time.Minute), now.Add(-2*time.Hour), now.Add(-time.Minute))
+	require.Equal(t, "also expired", served())
 }
 
 // While one connection checks the files, others get the current certificate right away.

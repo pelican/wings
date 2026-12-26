@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -48,8 +49,8 @@ func newCertificateReloader(certFile, keyFile string) (*certificateReloader, err
 }
 
 // GetCertificate can be used as the GetCertificate function of a tls.Config. If the
-// files can not be read, or do not hold a matching certificate and key, the previous
-// certificate stays in use. Only one connection at a time checks the files, and the others
+// files can not be read, or do not hold a matching certificate and key that are valid now,
+// the previous certificate stays in use. Only one connection at a time checks the files, and the others
 // do not wait for it, so slow storage can not hold up every new connection.
 func (r *certificateReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if !r.mu.TryLock() {
@@ -88,9 +89,20 @@ func (r *certificateReloader) reload() (bool, error) {
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
+	// Files that hold an expired certificate, or one that is not valid yet, do not replace
+	// one that still works.
+	now := time.Now()
+	if current := r.cert.Load(); current != nil && isValidAt(current.Leaf, now) && !isValidAt(cert.Leaf, now) {
+		return false, errors.Errorf("the certificate is only valid from %s to %s",
+			cert.Leaf.NotBefore.Format(time.RFC3339), cert.Leaf.NotAfter.Format(time.RFC3339))
+	}
 	r.cert.Store(&cert)
 	r.failedAt = time.Time{}
 	return true, nil
+}
+
+func isValidAt(cert *x509.Certificate, t time.Time) bool {
+	return !t.Before(cert.NotBefore) && !t.After(cert.NotAfter)
 }
 
 // statFile returns the zero state for a file that can not be read, so that a file
