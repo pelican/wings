@@ -195,21 +195,21 @@ func (v Variables) Get(key string) string {
 		return ""
 	}
 
-	switch val.(type) {
+	switch v := val.(type) {
 	case int:
-		return strconv.Itoa(val.(int))
+		return strconv.Itoa(v)
 	case int32:
-		return strconv.FormatInt(val.(int64), 10)
+		return strconv.FormatInt(int64(v), 10)
 	case int64:
-		return strconv.FormatInt(val.(int64), 10)
+		return strconv.FormatInt(v, 10)
 	case float32:
-		return fmt.Sprintf("%f", val.(float32))
+		return fmt.Sprintf("%f", v)
 	case float64:
-		return fmt.Sprintf("%f", val.(float64))
+		return fmt.Sprintf("%f", v)
 	case bool:
-		return strconv.FormatBool(val.(bool))
+		return strconv.FormatBool(v)
 	case string:
-		return val.(string)
+		return v
 	}
 
 	// TODO: I think we can add a check for val == nil and return an empty string for those

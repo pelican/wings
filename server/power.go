@@ -268,7 +268,7 @@ func (s *Server) onBeforeStart() error {
 			return err
 		}
 		// used space is greater than the configured disk space
-		if used >= s.DiskSpace() {
+		if s.DiskSpace() > 0 && used >= s.DiskSpace() {
 			return errors.New("currently used disk space is more than allocated")
 		}
 	} else {

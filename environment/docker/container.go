@@ -80,11 +80,12 @@ func (e *Environment) Attach(ctx context.Context) error {
 	}
 
 	// Set the stream again with the container.
-	if st, err := e.client.ContainerAttach(ctx, e.Id, opts); err != nil {
+	st, err := e.client.ContainerAttach(ctx, e.Id, opts)
+	if err != nil {
 		return errors.WrapIf(err, "environment/docker: error while attaching to container")
-	} else {
-		e.SetStream(&st.HijackedResponse)
 	}
+	stream := &st.HijackedResponse
+	e.SetStream(stream)
 
 	go func() {
 		// Don't use the context provided to the function, that'll cause the polling to
@@ -92,8 +93,8 @@ func (e *Environment) Attach(ctx context.Context) error {
 		// function is to avoid a hang situation when trying to attach to a container.
 		pollCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		defer e.stream.Close()
 		defer func() {
+			stream.Close()
 			e.SetStream(nil)
 			// The stream can end without the container stopping, in which case it is
 			// attached to again rather than treating the server as stopped. A server
@@ -115,7 +116,7 @@ func (e *Environment) Attach(ctx context.Context) error {
 			}
 		}()
 
-		if err := system.ScanReader(e.stream.Reader, func(v []byte) {
+		if err := system.ScanReader(stream.Reader, func(v []byte) {
 			e.logCallbackMx.Lock()
 			defer e.logCallbackMx.Unlock()
 			e.logCallback(v)

@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apex/log"
@@ -22,9 +22,8 @@ var dockerEvents = []string{
 }
 
 type diskSpaceLimiter struct {
-	o      sync.Once
-	mu     sync.Mutex
-	server *Server
+	triggered atomic.Bool
+	server    *Server
 }
 
 type FeatureMatchPayload struct {
@@ -39,9 +38,7 @@ func newDiskLimiter(s *Server) *diskSpaceLimiter {
 
 // Reset the disk space limiter status.
 func (dsl *diskSpaceLimiter) Reset() {
-	dsl.mu.Lock()
-	dsl.o = sync.Once{}
-	dsl.mu.Unlock()
+	dsl.triggered.Store(false)
 }
 
 // Trigger the disk space limiter which will attempt to stop a running server instance within
@@ -50,12 +47,12 @@ func (dsl *diskSpaceLimiter) Reset() {
 // This function is only executed one time, so whenever a server is marked as booting the limiter
 // should be reset, so it can properly be triggered as needed.
 func (dsl *diskSpaceLimiter) Trigger() {
-	dsl.o.Do(func() {
+	if dsl.triggered.CompareAndSwap(false, true) {
 		dsl.server.PublishConsoleOutputFromDaemon("Server is exceeding the assigned disk space limit, stopping process now.")
 		if err := dsl.server.Environment.WaitForStop(dsl.server.Context(), time.Minute, true); err != nil {
 			dsl.server.Log().WithField("error", err).Error("failed to stop server after exceeding space limit!")
 		}
-	})
+	}
 }
 
 // processConsoleOutputEvent handles output from a server's Docker container

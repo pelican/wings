@@ -79,7 +79,7 @@ func (s *Server) install(reinstall bool) error {
 		// since whatever is calling this function should handle the error and
 		// will end up logging the same one.
 		if err == nil {
-			l.WithField("error", err)
+			l = l.WithField("error", serr)
 		}
 
 		l.Warn("failed to notify panel of server install state")
@@ -253,7 +253,10 @@ func (s *Server) IsInProtectedState() bool {
 
 // RemoveContainer removes the installation container for the server.
 func (ip *InstallationProcess) RemoveContainer() error {
-	_, err := ip.client.ContainerRemove(ip.Server.Context(), ip.Server.ID()+"_installer", client.ContainerRemoveOptions{
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, err := ip.client.ContainerRemove(ctx, ip.Server.ID()+"_installer", client.ContainerRemoveOptions{
 		RemoveVolumes: true,
 		Force:         true,
 	})
@@ -676,8 +679,7 @@ func (ip *InstallationProcess) resourceLimits() container.Resources {
 
 	// Create a copy of the configuration, so we're not accidentally making
 	// changes to the underlying server build data.
-	c := *ip.Server.Config()
-	cfg := c.Build
+	cfg := ip.Server.cfg.snapshot().Build
 	if cfg.MemoryLimit < limits.Memory {
 		cfg.MemoryLimit = limits.Memory
 	}
