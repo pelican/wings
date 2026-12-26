@@ -12,6 +12,13 @@ import (
 	"github.com/pelican/wings/config"
 )
 
+// The transport protocols an allocation can be exposed over.
+const (
+	ProtocolTCP  = "tcp"
+	ProtocolUDP  = "udp"
+	ProtocolBoth = "both"
+)
+
 // DefaultAllocationMapping defines the IP and port mapping for a server
 type DefaultAllocationMapping struct {
 	Ip   string `json:"ip"`
@@ -35,6 +42,25 @@ type Allocations struct {
 	// Mappings contains all the ports that should be assigned to a given server
 	// attached to the IP they correspond to.
 	Mappings map[string][]int `json:"mappings"`
+
+	// Protocols optionally restricts the transport protocol of individual ports listed in
+	// Mappings, keyed by IP and then by port. Valid values are "tcp", "udp" and "both". Any
+	// port that is not listed here, or that has an unrecognised value, is exposed over both
+	// TCP and UDP, which keeps payloads from Panels that predate this field working as before.
+	Protocols map[string]map[int]string `json:"protocols,omitempty"`
+}
+
+// protocolsFor returns the transport protocols that the given IP and port should be exposed
+// over. Anything other than an explicit "tcp" or "udp" results in both being exposed.
+func (a *Allocations) protocolsFor(ip string, port int) []network.IPProtocol {
+	switch strings.ToLower(a.Protocols[ip][port]) {
+	case ProtocolTCP:
+		return []network.IPProtocol{network.TCP}
+	case ProtocolUDP:
+		return []network.IPProtocol{network.UDP}
+	default:
+		return []network.IPProtocol{network.TCP, network.UDP}
+	}
 }
 
 // Converts the server allocation mappings into a format that can be understood by Docker. While
@@ -45,7 +71,8 @@ type Allocations struct {
 func (a *Allocations) Bindings() network.PortMap {
 	out := network.PortMap{}
 
-	for ip, ports := range a.Mappings {
+	for rawIP, ports := range a.Mappings {
+		ip := rawIP
 		// An empty IP binds on all interfaces, which the Docker API represents
 		// with the zero netip.Addr.
 		var hostIP netip.Addr
@@ -69,11 +96,10 @@ func (a *Allocations) Bindings() network.PortMap {
 				HostPort: strconv.Itoa(port),
 			}
 
-			tcp, _ := network.PortFrom(uint16(port), network.TCP)
-			udp, _ := network.PortFrom(uint16(port), network.UDP)
-
-			out[tcp] = append(out[tcp], binding)
-			out[udp] = append(out[udp], binding)
+			for _, proto := range a.protocolsFor(rawIP, port) {
+				key, _ := network.PortFrom(uint16(port), proto)
+				out[key] = append(out[key], binding)
+			}
 		}
 	}
 
