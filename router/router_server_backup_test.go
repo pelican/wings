@@ -90,6 +90,10 @@ func (c backupTestRemoteClient) PushServerStateChange(context.Context, string, r
 	return nil
 }
 
+func (c backupTestRemoteClient) SendHeartbeat(context.Context) (string, error) {
+	return "", nil
+}
+
 func (c backupTestRemoteClient) SetCredentials(id, token string) {
 	if c.credentials != nil {
 		c.credentials <- [2]string{id, token}
