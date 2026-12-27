@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -91,36 +92,43 @@ func TestReservedPortsAreNotChecked(t *testing.T) {
 	require.Empty(t, reserved)
 }
 
-func TestContainersThatCannotBeRemovedAreKept(t *testing.T) {
-	var broken atomic.Bool
-	broken.Store(true)
-	var removed atomic.Int32
+// failingRemovals is how often the stand-in for Docker fails to remove a container.
+var failingRemovals atomic.Int32
+
+// The client is only made once, so all the tests share the same stand-in.
+func TestMain(m *testing.M) {
 	docker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Api-Version", "1.47")
-		if r.Method != http.MethodDelete {
-			return
-		}
-		if broken.Load() {
+		if r.Method == http.MethodDelete && failingRemovals.Add(-1) >= 0 {
 			w.WriteHeader(http.StatusInternalServerError)
-			return
 		}
-		removed.Add(1)
-		w.WriteHeader(http.StatusNoContent)
 	}))
-	defer docker.Close()
-	t.Setenv("DOCKER_HOST", strings.Replace(docker.URL, "http", "tcp", 1))
+	_ = os.Setenv("DOCKER_HOST", strings.Replace(docker.URL, "http", "tcp", 1))
+	code := m.Run()
+	docker.Close()
+	os.Exit(code)
+}
 
+func TestContainersThatCannotBeRemovedAreTriedAgain(t *testing.T) {
+	failingRemovals.Store(2)
 	c, _ := add(t, "stuck", 25565)
 	c.containers = []string{"container"}
 
 	require.True(t, Stop("stuck"))
 	require.Equal(t, []string{"container"}, c.containers)
 
-	// It is over, but the next server on the port tries again.
-	broken.Store(false)
+	// It is over, but a server on the port waits until it is gone.
 	Reserve([]int{25565})()
 	require.Empty(t, c.containers)
-	require.EqualValues(t, 1, removed.Load())
-	require.NotContains(t, checks, "stuck")
+	require.True(t, c.isRemoved())
+	require.False(t, Stop("stuck"))
+}
+
+func TestPortsOfAStuckContainerStayInUse(t *testing.T) {
+	failingRemovals.Store(0)
+	c, ctx := add(t, "stuck", 25565)
+	c.stuck = true
+	require.True(t, c.started(ctx, nil))
+	Reserve([]int{25565})()
 	require.False(t, Stop("stuck"))
 }

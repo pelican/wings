@@ -56,6 +56,8 @@ const (
 	readyTimeout = 5 * time.Second
 	// removeTimeout is the time a container has to be removed.
 	removeTimeout = 10 * time.Second
+	// reserveTimeout is how long a server that starts keeps trying to remove one.
+	reserveTimeout = 5 * time.Second
 )
 
 var (
@@ -91,6 +93,8 @@ type Check struct {
 	work       sync.Mutex
 	containers []string
 	timer      *time.Timer
+	// stuck says that a container that does not answer could not be removed.
+	stuck bool
 }
 
 var (
@@ -170,6 +174,10 @@ func (c *Check) started(ctx context.Context, ready []Port) bool {
 		c.ended = true
 		return false
 	}
+	if c.stuck {
+		// That one may be on any of the ports.
+		return true
+	}
 	c.uses = nil
 	for _, port := range ready {
 		c.uses = append(c.uses, port.Port)
@@ -246,7 +254,15 @@ func Reserve(ports []int) func() {
 
 	var wg sync.WaitGroup
 	for _, c := range conflicts {
-		wg.Go(func() { c.end() })
+		wg.Go(func() {
+			// Docker refuses to start the server while a container is on its port.
+			for giveUp := time.Now().Add(reserveTimeout); ; time.Sleep(250 * time.Millisecond) {
+				c.end()
+				if c.isRemoved() || time.Now().After(giveUp) {
+					return
+				}
+			}
+		})
 	}
 	wg.Wait()
 
@@ -323,6 +339,12 @@ func (c *Check) remove() {
 	delete(checks, c.ID)
 }
 
+func (c *Check) isRemoved() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return checks[c.ID] != c
+}
+
 func removeContainer(cli *client.Client, id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
 	defer cancel()
@@ -361,7 +383,7 @@ func (c *Check) run(ctx context.Context, cli *client.Client, ports []Port, bindi
 	c.containers = append(c.containers, name)
 	// Docker would still create the container after a request that is canceled,
 	// and then it could not be removed yet.
-	createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
+	createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
 	defer cancel()
 	_, err := cli.ContainerCreate(createCtx, client.ContainerCreateOptions{
 		Name: name,
@@ -391,8 +413,12 @@ func (c *Check) run(ctx context.Context, cli *client.Client, ports []Port, bindi
 	} else {
 		err = startAndWait(ctx, cli, name)
 	}
-	if err != nil && removeContainer(cli, name) == nil {
-		c.containers = c.containers[:len(c.containers)-1]
+	if err != nil {
+		if removeContainer(cli, name) == nil {
+			c.containers = c.containers[:len(c.containers)-1]
+		} else {
+			c.stuck = true
+		}
 	}
 	return err
 }
