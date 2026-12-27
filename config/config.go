@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"text/template"
 	"time"
 
@@ -549,6 +550,8 @@ func GetJwtAlgorithm() *jwt.HMACSHA {
 	return _jwtAlgo
 }
 
+var renameFile = os.Rename
+
 // WriteToDisk writes the configuration to the disk. This is a thread safe operation
 // and will only allow one write at a time. Additional calls while writing are
 // queued up.
@@ -614,8 +617,17 @@ func WriteToDisk(c *Configuration) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return err
+	if err := renameFile(tmpPath, targetPath); err != nil {
+		if !errors.Is(err, syscall.EBUSY) {
+			return err
+		}
+		// When config.yml is bind-mounted as a single file (e.g. in Docker),
+		// renaming over the mount point fails with EBUSY; fall back to an
+		// in-place write while keeping cleanup=true so tmpPath is removed.
+		if err := os.WriteFile(targetPath, b, 0o600); err != nil {
+			return err
+		}
+		return nil
 	}
 	cleanup = false
 	return nil
