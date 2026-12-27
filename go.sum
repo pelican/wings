@@ -350,8 +350,8 @@ github.com/opencontainers/go-digest v1.0.0 h1:apOUWs51W5PlhuyGyz9FCeeBIOUDA/6nW8
 github.com/opencontainers/go-digest v1.0.0/go.mod h1:0JzlMkj0TRzQZfJkVvzbP0HBR3IKzErnv2BNG4W4MAM=
 github.com/opencontainers/image-spec v1.1.1 h1:y0fUlFfIZhPF1W537XOLg0/fcx6zcHCJwooC2xJA040=
 github.com/opencontainers/image-spec v1.1.1/go.mod h1:qpqAh3Dmcf36wStyyWU+kCeDgrGnAve2nCC8+7h8Q0M=
-github.com/parkervcp/fsquota v0.0.0-20260601132657-d13427a22f09 h1:115EvPzndlxbjHYQkXHeg3YNYMx4MtT0IdY2hrLmAU4=
-github.com/parkervcp/fsquota v0.0.0-20260601132657-d13427a22f09/go.mod h1:6h6R2C6O5GUabNBvyjDF3qm4i1mPwM3QuqimqVeWqD0=
+github.com/parkervcp/fsquota v0.0.0-20261226213700-b8f55377e84d h1:k4jhCWk/xMIufbpdOZD4/Vuz6GwxXyB6N3lnDooLztY=
+github.com/parkervcp/fsquota v0.0.0-20261226213700-b8f55377e84d/go.mod h1:6h6R2C6O5GUabNBvyjDF3qm4i1mPwM3QuqimqVeWqD0=
 github.com/patrickmn/go-cache v2.1.0+incompatible h1:HRMgzkcYKYpi3C8ajMPV8OFXaaRUnok+kx1WdO15EQc=
 github.com/patrickmn/go-cache v2.1.0+incompatible/go.mod h1:3Qf8kWWT7OJRJbdiICTKqZju1ZixQ/KpMGzzAfe6+WQ=
 github.com/pelletier/go-toml/v2 v2.4.0 h1:Mwu0mAkUKbittDs3/ADDWXqMmq3EOK2VHiuCkV00Row=

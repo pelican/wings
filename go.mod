@@ -38,7 +38,7 @@ require (
 	github.com/moby/moby/api v1.57.0
 	github.com/moby/moby/client v0.6.3
 	github.com/opencontainers/image-spec v1.1.1
-	github.com/parkervcp/fsquota v0.0.0-20260601132657-d13427a22f09
+	github.com/parkervcp/fsquota v0.0.0-20261226213700-b8f55377e84d
 	github.com/patrickmn/go-cache v2.1.0+incompatible
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/pkg/sftp v1.13.13
