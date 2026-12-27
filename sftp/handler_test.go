@@ -15,6 +15,7 @@ import (
 
 	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/internal/database"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/server"
 	"github.com/pelican/wings/server/filesystem"
 )
@@ -276,11 +277,17 @@ func TestFilewriteOnlyTruncatesWhenRequested(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if !work.InBackground() {
+				t.Error("expected the open file to keep Wings from restarting")
+			}
 			if _, err := w.WriteAt([]byte("WORLD"), 6); err != nil {
 				t.Fatal(err)
 			}
 			if err := w.(io.Closer).Close(); err != nil {
 				t.Fatal(err)
+			}
+			if work.InBackground() {
+				t.Error("expected the closed file not to keep Wings from restarting")
 			}
 
 			b, err := os.ReadFile(filepath.Join(root, "test.txt"))

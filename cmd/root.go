@@ -508,7 +508,7 @@ func restartProcess() {
 
 // shutdownOnSignal waits for a signal, then saves the state of every server and
 // stops the HTTP server, which returns from Serve so that Wings can exit.
-func shutdownOnSignal(signals <-chan os.Signal, manager *server.Manager, srv *http.Server, done chan<- struct{}) {
+func shutdownOnSignal(signals chan os.Signal, manager *server.Manager, srv *http.Server, done chan<- struct{}) {
 	defer close(done)
 	sig := <-signals
 	log.WithField("signal", sig.String()).Info("received signal, shutting down")
@@ -521,9 +521,11 @@ func shutdownOnSignal(signals <-chan os.Signal, manager *server.Manager, srv *ht
 		log.WithField("error", err).Warn("failed to stop the HTTP server cleanly")
 		_ = srv.Close()
 	}
-	// Don't start again if Wings was asked to stop in the meantime.
-	if _, ok := sig.(restartSignal); ok && len(signals) == 0 {
-		restartRequested.Store(true)
+	if _, ok := sig.(restartSignal); ok {
+		// Don't start again if Wings was asked to stop in the meantime. From here on
+		// a signal stops the process right away, so that none is missed.
+		signal.Stop(signals)
+		restartRequested.Store(len(signals) == 0)
 	}
 }
 

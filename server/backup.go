@@ -83,9 +83,6 @@ func (s *Server) readIgnoreFile(name string) (string, error) {
 // websocket. We let the actual backup system handle notifying the panel of the
 // status, but that won't emit a websocket event.
 func (s *Server) Backup(b backup.BackupInterface) error {
-	s.backups.Add(1)
-	defer s.backups.Add(-1)
-
 	ignored := b.Ignored()
 	if b.Ignored() == "" {
 		if i, err := s.getServerwideIgnoredFiles(); err != nil {

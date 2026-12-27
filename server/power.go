@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/environment"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/server/filesystem/quotas"
 	"github.com/pelican/wings/system"
 )
@@ -108,6 +109,12 @@ func (s *Server) lifecycleBusyError() error {
 // function rather than making direct calls to the start/stop/restart functions on the
 // environment struct.
 func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error {
+	done, ok := work.Begin()
+	if !ok {
+		return ErrRestarting
+	}
+	defer done()
+
 	if s.IsInstalling() || s.IsTransferring() || s.IsRestoring() {
 		if s.IsRestoring() {
 			return ErrServerIsRestoring

@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"emperror.dev/errors"
@@ -40,9 +39,6 @@ type Server struct {
 
 	emitterLock sync.Mutex
 	powerLock   *system.Locker
-
-	// The number of backups being made of this server.
-	backups atomic.Int32
 
 	// lifecycleMu makes the check-and-set for the installing, transferring and
 	// restoring states one atomic step, so that only one of them can start at a

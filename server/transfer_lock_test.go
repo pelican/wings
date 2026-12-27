@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/pelican/wings/environment"
+	"github.com/pelican/wings/internal/work"
 )
 
 // stateEnvironment reports a fixed process state. Calls to any other method of
@@ -97,5 +98,18 @@ func TestLockForIncomingTransferRefusesBusyServer(t *testing.T) {
 				t.Fatal("a refused transfer must release the power lock")
 			}
 		})
+	}
+}
+
+// TestPowerActionsAreRefusedBeforeRestart checks that a power action does not
+// start once Wings is about to restart, because it would be interrupted.
+func TestPowerActionsAreRefusedBeforeRestart(t *testing.T) {
+	s := newTransferLockServer(t, environment.ProcessOfflineState)
+	if !work.Stop() {
+		t.Fatal("expected nothing to be running")
+	}
+	defer work.Resume()
+	if err := s.HandlePowerAction(PowerActionStart); !errors.Is(err, ErrRestarting) {
+		t.Fatalf("expected the start to be refused, got %v", err)
 	}
 }

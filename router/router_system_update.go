@@ -14,9 +14,8 @@ import (
 
 	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/internal/updater"
-	"github.com/pelican/wings/router/downloader"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/router/middleware"
-	"github.com/pelican/wings/server"
 	"github.com/pelican/wings/system"
 )
 
@@ -103,8 +102,7 @@ func postSystemUpdate(c *gin.Context) {
 		return
 	}
 
-	manager := middleware.ExtractManager(c)
-	if isBusy(manager) {
+	if work.InBackground() {
 		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "Wings can not update while it is working on a server."})
 		return
 	}
@@ -113,7 +111,7 @@ func postSystemUpdate(c *gin.Context) {
 	go func() {
 		logger := log.WithFields(log.Fields{"current_version": system.Version, "latest_version": latest})
 		logger.Info("updating Wings at the request of the Panel")
-		if err := update(u, latest, manager); err != nil {
+		if err := update(u, latest); err != nil {
 			logger.WithField("error", err).Error("failed to update Wings")
 			updating.Store(false)
 			return
@@ -126,8 +124,8 @@ func postSystemUpdate(c *gin.Context) {
 }
 
 // update downloads a release and replaces the current binary with it once nothing
-// is running that a restart would interrupt.
-func update(u wingsUpdater, tag string, manager *server.Manager) error {
+// is running that a restart would interrupt. No new work is accepted from then on.
+func update(u wingsUpdater, tag string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), updateTimeout)
 	defer cancel()
 
@@ -135,7 +133,7 @@ func update(u wingsUpdater, tag string, manager *server.Manager) error {
 	if err != nil {
 		return err
 	}
-	for deadline := time.Now().Add(updateIdleTimeout); isBusy(manager) || middleware.ActiveRequests() > 0; {
+	for deadline := time.Now().Add(updateIdleTimeout); !work.Stop(); {
 		if time.Now().After(deadline) {
 			_ = os.Remove(path)
 			return errUpdateBusy
@@ -143,14 +141,9 @@ func update(u wingsUpdater, tag string, manager *server.Manager) error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	if err := u.Replace(path); err != nil {
+		work.Resume()
 		_ = os.Remove(path)
 		return err
 	}
 	return nil
-}
-
-// isBusy reports whether something is running in the background that a restart
-// would interrupt.
-func isBusy(manager *server.Manager) bool {
-	return downloader.Active() > 0 || manager.Find((*server.Server).IsBusy) != nil
 }

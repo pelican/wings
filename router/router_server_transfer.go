@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/pelican/wings/environment"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/router/middleware"
 	"github.com/pelican/wings/server"
 	"github.com/pelican/wings/server/installer"
@@ -76,7 +77,7 @@ func postServerTransfer(c *gin.Context) {
 	trnsfr := transfer.New(context.Background(), s)
 	transfer.Outgoing().Add(trnsfr)
 
-	go func() {
+	work.Go(func() {
 		defer transfer.Outgoing().Remove(trnsfr)
 
 		if _, err := trnsfr.PushArchiveToTarget(data.URL, data.Token, data.Backups); err != nil {
@@ -99,7 +100,7 @@ func postServerTransfer(c *gin.Context) {
 		// we clean up our statuses for failure.
 
 		trnsfr.Log().Debug("transfer complete")
-	}()
+	})
 
 	c.Status(http.StatusAccepted)
 }

@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/pelican/wings/config"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/server"
 	"github.com/pelican/wings/server/filesystem"
 )
@@ -98,7 +99,7 @@ func (w quotaWriterAt) WriteAt(p []byte, off int64) (int, error) {
 }
 
 func (w quotaWriterAt) Close() error {
-	w.slot.close()
+	defer w.slot.close()
 	if c, ok := w.WriterAt.(io.Closer); ok {
 		return c.Close()
 	}
@@ -212,6 +213,17 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	slot := h.openFile()
 	if slot == nil {
 		return nil, sftp.ErrSSHFxFailure
+	}
+	// Wings doesn't restart by itself until the file is closed again.
+	done, ok := work.Begin()
+	if !ok {
+		slot.close()
+		return nil, sftp.ErrSSHFxFailure
+	}
+	free := slot.release
+	slot.release = func() {
+		free()
+		done()
 	}
 	// Only truncate the file when the client asks for it, a client resuming an
 	// upload opens the existing file without SSH_FXF_TRUNC and writes the rest.

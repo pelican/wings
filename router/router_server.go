@@ -12,6 +12,7 @@ import (
 	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/pelican/wings/config"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/server/filesystem/quotas"
 
 	"github.com/pelican/wings/router/downloader"
@@ -118,7 +119,7 @@ func postServerPower(c *gin.Context) {
 	// Pass the actual heavy processing off to a separate thread to handle so that
 	// we can immediately return a response from the server. Some of these actions
 	// can take quite some time, especially stopping or restarting.
-	go func(s *server.Server) {
+	work.Go(func() {
 		if data.WaitSeconds < 0 || data.WaitSeconds > 300 {
 			data.WaitSeconds = 30
 		}
@@ -132,7 +133,7 @@ func postServerPower(c *gin.Context) {
 					Error("encountered error processing a server power action in the background")
 			}
 		}
-	}(s)
+	})
 
 	c.Status(http.StatusAccepted)
 }
@@ -186,7 +187,7 @@ func postServerSync(c *gin.Context) {
 func postServerInstall(c *gin.Context) {
 	s := ExtractServer(c)
 
-	go func(s *server.Server) {
+	work.Go(func() {
 		s.Log().Info("syncing server state with remote source before executing installation process")
 		if err := s.Sync(); err != nil {
 			s.Log().WithField("error", err).Error("failed to sync server state with Panel")
@@ -196,7 +197,7 @@ func postServerInstall(c *gin.Context) {
 		if err := s.Install(); err != nil {
 			s.Log().WithField("error", err).Error("failed to execute server installation process")
 		}
-	}(s)
+	})
 
 	c.Status(http.StatusAccepted)
 }
@@ -212,11 +213,11 @@ func postServerReinstall(c *gin.Context) {
 		return
 	}
 
-	go func(s *server.Server) {
+	work.Go(func() {
 		if err := s.Reinstall(); err != nil {
 			s.Log().WithField("error", err).Error("failed to complete server re-install process")
 		}
-	}(s)
+	})
 
 	c.Status(http.StatusAccepted)
 }
@@ -290,7 +291,7 @@ func deleteServer(c *gin.Context) {
 		// Copy what the goroutine needs: "s" is set to nil below, before it runs.
 		p := s.Filesystem().Path()
 		uuid, pid := s.Config().Uuid, s.Config().Pid
-		go func(p, uuid string, pid int) {
+		work.Go(func() {
 			if err := os.RemoveAll(p); err != nil {
 				log.WithFields(log.Fields{"path": p, "error": err}).
 					Warn("failed to remove server files during deletion process")
@@ -302,7 +303,7 @@ func deleteServer(c *gin.Context) {
 						Warn("failed to remove quota during deletion process")
 				}
 			}
-		}(p, uuid, pid)
+		})
 	}
 
 	if err := s.Filesystem().Close(); err != nil {

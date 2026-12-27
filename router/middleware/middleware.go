@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"emperror.dev/errors"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/internal/network"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/remote"
 	"github.com/pelican/wings/router/tokens"
 	"github.com/pelican/wings/server"
@@ -206,7 +206,9 @@ func RequireAuthorization() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "You are not authorized to access this endpoint."})
 			return
 		}
-		ClearDeadlines(c)
+		if !ClearDeadlines(c) {
+			return
+		}
 		c.Next()
 	}
 }
@@ -221,23 +223,21 @@ func isPanelAddress(allowlist []string, clientIP string) bool {
 	return network.IsAllowed(allowlist, "", addr)
 }
 
-// activeRequests is the number of authenticated requests being handled.
-var activeRequests atomic.Int64
-
-// ActiveRequests returns the number of authenticated requests being handled,
-// without open websockets. Requests that have not authenticated are not counted,
-// so that they can not keep Wings from updating.
-func ActiveRequests() int64 {
-	return activeRequests.Load()
-}
-
-// TrackRequests keeps ActiveRequests up to date.
+// TrackRequests marks requests as work until they have been handled, once
+// ClearDeadlines has been called for them.
 func TrackRequests() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Set("active_request", false)
+		var done func()
+		c.Set("track_request", func() (ok bool) {
+			if done == nil {
+				done, ok = work.BeginRequest()
+				return ok
+			}
+			return true
+		})
 		defer func() {
-			if c.GetBool("active_request") {
-				activeRequests.Add(-1)
+			if done != nil {
+				done()
 			}
 		}()
 		c.Next()
@@ -246,15 +246,21 @@ func TrackRequests() gin.HandlerFunc {
 
 // ClearDeadlines removes the deadlines the server applies to requests that have
 // not authenticated, so that an authenticated request is able to send and
-// receive large bodies, such as file uploads, downloads and server transfers.
-func ClearDeadlines(c *gin.Context) {
-	if active, tracked := c.Get("active_request"); tracked && active == false {
-		c.Set("active_request", true)
-		activeRequests.Add(1)
+// receive large bodies, such as file uploads, downloads and server transfers. It
+// aborts the request and returns false when Wings is about to restart.
+//
+// Requests that have not authenticated are not tracked as work, so that they can
+// not keep Wings from updating.
+func ClearDeadlines(c *gin.Context) bool {
+	if track, ok := c.Value("track_request").(func() bool); ok && !track() {
+		c.Header("Retry-After", "5")
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "Wings is restarting."})
+		return false
 	}
 	rc := http.NewResponseController(c.Writer)
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
+	return true
 }
 
 // RemoteDownloadEnabled checks if remote downloads are enabled for this instance
