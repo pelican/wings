@@ -407,6 +407,13 @@ type Downloader struct {
 	serverCache   map[string][]string
 }
 
+// Active returns the number of downloads being processed.
+func Active() int {
+	instance.mu.RLock()
+	defer instance.mu.RUnlock()
+	return len(instance.downloadCache)
+}
+
 // track tracks a download in the internal cache for this instance.
 func (d *Downloader) track(dl *Download) {
 	d.mu.Lock()

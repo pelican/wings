@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"emperror.dev/errors"
@@ -220,10 +221,37 @@ func isPanelAddress(allowlist []string, clientIP string) bool {
 	return network.IsAllowed(allowlist, "", addr)
 }
 
+// activeRequests is the number of authenticated requests being handled.
+var activeRequests atomic.Int64
+
+// ActiveRequests returns the number of authenticated requests being handled,
+// without open websockets. Requests that have not authenticated are not counted,
+// so that they can not keep Wings from updating.
+func ActiveRequests() int64 {
+	return activeRequests.Load()
+}
+
+// TrackRequests keeps ActiveRequests up to date.
+func TrackRequests() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Set("active_request", false)
+		defer func() {
+			if c.GetBool("active_request") {
+				activeRequests.Add(-1)
+			}
+		}()
+		c.Next()
+	}
+}
+
 // ClearDeadlines removes the deadlines the server applies to requests that have
 // not authenticated, so that an authenticated request is able to send and
 // receive large bodies, such as file uploads, downloads and server transfers.
 func ClearDeadlines(c *gin.Context) {
+	if active, tracked := c.Get("active_request"); tracked && active == false {
+		c.Set("active_request", true)
+		activeRequests.Add(1)
+	}
 	rc := http.NewResponseController(c.Writer)
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})

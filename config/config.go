@@ -438,6 +438,10 @@ type Configuration struct {
 
 	// IgnorePanelConfigUpdates causes confiuration updates that are sent by the panel to be ignored.
 	IgnorePanelConfigUpdates bool `json:"ignore_panel_config_updates" yaml:"ignore_panel_config_updates"`
+
+	// IgnorePanelUpdateRequests stops the Panel from asking Wings to update itself to the latest
+	// release. It is only read from this file and can not be set by the Panel.
+	IgnorePanelUpdateRequests bool `json:"-" yaml:"ignore_panel_update_requests"`
 }
 
 // SearchRecursion holds the configuration for directory search recursion settings.

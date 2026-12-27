@@ -252,6 +252,12 @@ func (s *Server) IsInProtectedState() bool {
 	return s.IsInstalling() || s.IsTransferring() || s.IsRestoring()
 }
 
+// IsBusy reports whether something is running for the server that would be lost if
+// Wings stopped now. A running server is not busy, it keeps running without Wings.
+func (s *Server) IsBusy() bool {
+	return s.IsInProtectedState() || s.ExecutingPowerAction() || s.backups.Load() > 0
+}
+
 // RemoveContainer removes the installation container for the server.
 func (ip *InstallationProcess) RemoveContainer() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

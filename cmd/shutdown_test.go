@@ -52,3 +52,33 @@ func TestShutdownOnSignalSavesStatesAndStopsServer(t *testing.T) {
 		t.Fatal("expected shutdown to signal completion")
 	}
 }
+
+// Wings only starts again when it was stopped to restart, and not when it was
+// asked to stop before it could.
+func TestShutdownOnSignalRestartsOnlyWhenAsked(t *testing.T) {
+	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
+	require.NoError(t, err)
+	cfg.AuthenticationToken = "test-token"
+	cfg.System.RootDirectory = t.TempDir()
+	config.Set(cfg)
+	t.Cleanup(func() { restartRequested.Store(false) })
+
+	for name, tc := range map[string]struct {
+		signals []os.Signal
+		restart bool
+	}{
+		"stop":                  {[]os.Signal{syscall.SIGTERM}, false},
+		"restart":               {[]os.Signal{restartSignal{}}, true},
+		"stop while restarting": {[]os.Signal{restartSignal{}, syscall.SIGTERM}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			restartRequested.Store(false)
+			signals := make(chan os.Signal, len(tc.signals))
+			for _, s := range tc.signals {
+				signals <- s
+			}
+			shutdownOnSignal(signals, server.NewEmptyManager(nil), &http.Server{}, make(chan struct{}))
+			require.Equal(t, tc.restart, restartRequested.Load())
+		})
+	}
+}
