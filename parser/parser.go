@@ -24,6 +24,13 @@ import (
 	"github.com/pelican/wings/config"
 )
 
+func init() {
+	// Force INI format to be "key = value" once at startup to avoid data races
+	// when multiple configuration files are parsed concurrently.
+	ini.PrettyFormat = false
+	ini.PrettyEqual = true
+}
+
 // ConfigFile is the handle to a configuration file that is parsed and then rewritten
 // in place. It is satisfied by both *os.File and filesystem.File.
 type ConfigFile interface {
@@ -685,10 +692,6 @@ func (f *ConfigurationFile) parseIniFile(file ConfigFile) error {
 		return err
 	}
 
-	// Force format to be key = value
-	ini.PrettyFormat = false
-	ini.PrettyEqual = true
-
 	for _, replacement := range f.Replace {
 		var (
 			path         []string
@@ -984,6 +987,7 @@ func (f *ConfigurationFile) parsePropertiesFile(file ConfigFile) error {
 
 	s := bytes.NewBuffer(nil)
 	scanner := bufio.NewScanner(bytes.NewReader(b))
+	scanner.Buffer(make([]byte, 0, 64*1024), maxConfigFileSize)
 	// Scan until we hit a line that is not a comment that actually has content
 	// on it. Keep appending the comments until that time.
 	for scanner.Scan() {
@@ -1034,7 +1038,8 @@ func (f *ConfigurationFile) parsePropertiesFile(file ConfigFile) error {
 		//
 		// See the docblock for this function for more details, do not change this
 		// or you'll cause a flood of new issue reports no one wants to deal with.
-		s.WriteString(key + "=" + strings.Trim(strconv.QuoteToASCII(value), "\"") + "\n")
+		quoted := strconv.QuoteToASCII(value)
+		s.WriteString(key + "=" + quoted[1:len(quoted)-1] + "\n")
 	}
 
 	return rewrite(file, s.Bytes())

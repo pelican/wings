@@ -145,7 +145,7 @@ func configureCmdRun(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	cfg, err := config.NewAtPath(configPath)
+	cfg, err := config.NewAtPath(configureArgs.ConfigPath)
 	if err != nil {
 		panic(err)
 	}
