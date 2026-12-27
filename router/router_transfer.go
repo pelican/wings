@@ -352,6 +352,12 @@ out:
 					return
 				}
 
+				// Extracting stops at the end of the tar archive, before the last bytes of the gzip stream.
+				if _, err := io.Copy(io.Discard, tee); err != nil {
+					middleware.CaptureAndAbort(c, err)
+					return
+				}
+
 				// Store the CALCULATED checksum for later verification
 				archiveChecksum = hex.EncodeToString(archiveHasher.Sum(nil))
 
