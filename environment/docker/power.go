@@ -13,6 +13,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/pelican/wings/environment"
+	"github.com/pelican/wings/internal/portcheck"
 	"github.com/pelican/wings/remote"
 )
 
@@ -119,6 +120,13 @@ func (e *Environment) Start(ctx context.Context) error {
 	if err := e.Attach(actx); err != nil {
 		return errors.WrapIf(err, "environment/docker: failed to attach to container")
 	}
+
+	// A port check may be answering on the ports of this server.
+	var ports []int
+	for _, mapped := range e.Configuration.Allocations().Mappings {
+		ports = append(ports, mapped...)
+	}
+	portcheck.Release(ports)
 
 	if _, err := e.client.ContainerStart(actx, e.Id, client.ContainerStartOptions{}); err != nil {
 		return errors.WrapIf(err, "environment/docker: failed to start container")

@@ -97,6 +97,7 @@ func init() {
 	rootCommand.AddCommand(configureCmd)
 	rootCommand.AddCommand(newDiagnosticsCommand())
 	rootCommand.AddCommand(newSelfupdateCommand())
+	rootCommand.AddCommand(newPortResponderCommand())
 }
 
 func isDockerSnap() bool {
