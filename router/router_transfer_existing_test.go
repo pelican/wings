@@ -3,12 +3,13 @@ package router
 import (
 	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"math/rand/v2"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -16,10 +17,12 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gbrlsnchs/jwt/v3"
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/pgzip"
 
 	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/environment"
@@ -111,11 +114,11 @@ func newExistingTransferRouter(t *testing.T, state string, opts ...wserver.Manag
 
 // transferBody returns a multipart transfer body with an archive holding name,
 // the checksum the source sends for it, and the given backups with their
-// checksums.
+// checksums. It is compressed the way the source does it.
 func transferBody(t *testing.T, name, content, checksum string, backups map[string]string) (*bytes.Buffer, string) {
 	t.Helper()
 	var archive bytes.Buffer
-	gz := gzip.NewWriter(&archive)
+	gz := pgzip.NewWriter(&archive)
 	tw := tar.NewWriter(gz)
 	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(content)), Typeflag: tar.TypeReg, ModTime: time.Now()}); err != nil {
 		t.Fatal(err)
@@ -166,7 +169,7 @@ func transferBody(t *testing.T, name, content, checksum string, backups map[stri
 }
 
 // postTransferBody sends body as a transfer of the test server with a valid token.
-func postTransferBody(t *testing.T, r *gin.Engine, body *bytes.Buffer, contentType string) *httptest.ResponseRecorder {
+func postTransferBody(t *testing.T, r *gin.Engine, body io.Reader, contentType string) *httptest.ResponseRecorder {
 	t.Helper()
 	token, err := jwt.Sign(tokens.TransferPayload{
 		Payload: jwt.Payload{
@@ -210,6 +213,24 @@ func TestPostTransfers_IntoExistingServer(t *testing.T) {
 		t.Errorf("expected one successful transfer report, got %v", got)
 	}
 	assertUnclaimed(t)
+}
+
+// The archive arrives in small pieces over a real connection, so extracting it can
+// finish before the last bytes of the gzip stream have been read. Those bytes are
+// part of the checksum.
+func TestPostTransfers_ChecksumCoversWholeArchive(t *testing.T) {
+	r, _, _, _, client := newExistingTransferRouter(t, environment.ProcessOfflineState, wserver.WithTransfersIntoExistingServers())
+
+	// Too large to be read completely while the archive format is being detected.
+	content := make([]byte, 1<<20)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(content)
+	body, contentType := transferBody(t, "world/level.dat", string(content), "", nil)
+	if w := postTransferBody(t, r, iotest.OneByteReader(body), contentType); w.Code != http.StatusOK {
+		t.Fatalf("expected the transfer to succeed, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := client.reported(); len(got) != 1 || !got[0] {
+		t.Errorf("expected one successful transfer report, got %v", got)
+	}
 }
 
 func TestPostTransfers_IntoExistingServerFailureKeepsServer(t *testing.T) {
