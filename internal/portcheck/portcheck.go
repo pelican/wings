@@ -47,6 +47,9 @@ const (
 	hashLabel  = "WingsHash"
 	executable = "/proc/self/exe"
 
+	typeLabel = "ContainerType"
+	typeValue = "port_responder"
+
 	// startTimeout is the time all the containers of a check have to start.
 	startTimeout = 20 * time.Second
 	// readyTimeout is the time a started container has to listen on its ports.
@@ -55,8 +58,13 @@ const (
 	removeTimeout = 10 * time.Second
 )
 
-// ErrNotSupported is returned if the ports cannot be checked on this machine.
-var ErrNotSupported = errors.Sentinel("portcheck: not supported on this machine")
+var (
+	// ErrNotSupported is returned if the ports cannot be checked on this machine.
+	ErrNotSupported = errors.Sentinel("portcheck: not supported on this machine")
+	// ErrInterrupted is returned if a server starts on one of the ports before the
+	// check is ready.
+	ErrInterrupted = errors.Sentinel("portcheck: a server is starting on one of the ports")
+)
 
 // Result says whether a port is answered during the check. It is not if
 // something else uses it, for example a running server.
@@ -71,13 +79,28 @@ type Check struct {
 	Key   string   `json:"key"`
 	Ports []Result `json:"ports"`
 
+	// cancel stops the containers from being started.
+	cancel context.CancelFunc
+	// uses has the ports the check may have containers on, and ended says that it
+	// is over. Both are guarded by mu.
+	uses  []int
+	ended bool
+
+	// work is held while containers are started or removed. It can take a while,
+	// so mu is never held at the same time, except to look something up.
+	work       sync.Mutex
 	containers []string
 	timer      *time.Timer
 }
 
 var (
-	mu     sync.Mutex
+	mu sync.Mutex
+	// checks has all the checks that may still have containers.
 	checks = map[string]*Check{}
+	// reserved counts the servers that are starting on a port.
+	reserved = map[int]int{}
+
+	imageMu sync.Mutex
 )
 
 // Start answers on the ports that are not in use until Stop is called, or until
@@ -93,11 +116,8 @@ func Start(ctx context.Context, ports []Port, duration time.Duration) (*Check, e
 		return nil, err
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
-
 	if err := ensureImage(ctx, cli); err != nil {
 		return nil, err
 	}
@@ -106,114 +126,257 @@ func Start(ctx context.Context, ports []Port, duration time.Duration) (*Check, e
 	if _, err := rand.Read(key); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	c := &Check{ID: uuid.NewString(), Key: hex.EncodeToString(key)}
+	c := &Check{ID: uuid.NewString(), Key: hex.EncodeToString(key), cancel: cancel}
+	c.work.Lock()
+	defer c.work.Unlock()
 
-	id, err := run(ctx, cli, c.Key, ports, duration)
-	if err == nil {
-		c.containers = append(c.containers, id)
-	}
+	ready := c.start(ctx, cli, c.register(ports), duration)
 	for _, port := range ports {
-		ready := err == nil
-		// A single port that is in use keeps the whole container from starting, so
-		// find out which ones are free.
-		if err != nil && len(ports) > 1 {
-			id, perr := run(ctx, cli, c.Key, []Port{port}, duration)
-			if ready = perr == nil; ready {
-				c.containers = append(c.containers, id)
-			} else {
-				log.WithField("port", port.String()).WithField("error", perr).Debug("portcheck: port is not available")
-			}
-		}
-		c.Ports = append(c.Ports, Result{Port: port, Ready: ready})
-	}
-	if err != nil && ctx.Err() != nil {
-		c.remove()
-		return nil, errors.WrapIf(err, "portcheck: could not start in time")
+		c.Ports = append(c.Ports, Result{Port: port, Ready: slices.Contains(ready, port)})
 	}
 
-	checks[c.ID] = c
-	c.timer = time.AfterFunc(duration, func() { Stop(c.ID) })
+	if !c.started(ctx, ready) {
+		c.remove()
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, errors.WrapIf(ctx.Err(), "portcheck: could not start in time")
+		}
+		return nil, errors.WithStack(ErrInterrupted)
+	}
+	c.timer = time.AfterFunc(duration, func() { c.end() })
 	return c, nil
+}
+
+// register adds the check, and returns the ports no server is starting on.
+func (c *Check) register(ports []Port) []Port {
+	mu.Lock()
+	defer mu.Unlock()
+	var free []Port
+	for _, port := range ports {
+		if reserved[port.Port] == 0 {
+			free = append(free, port)
+			c.uses = append(c.uses, port.Port)
+		}
+	}
+	checks[c.ID] = c
+	return free
+}
+
+// started keeps only the ports that are answered as the ones in use. It returns
+// false if the check was over before that.
+func (c *Check) started(ctx context.Context, ready []Port) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	if c.ended || ctx.Err() != nil {
+		c.ended = true
+		return false
+	}
+	c.uses = nil
+	for _, port := range ready {
+		c.uses = append(c.uses, port.Port)
+	}
+	return true
+}
+
+// start starts the containers, and returns the ports they answer on.
+func (c *Check) start(ctx context.Context, cli *client.Client, ports []Port, duration time.Duration) []Port {
+	bindings := map[Port]network.PortBinding{}
+	var published []Port
+	for _, port := range ports {
+		binding, ok, err := portBinding(port)
+		if err != nil {
+			log.WithField("port", port.String()).WithField("error", err).Warn("portcheck: port cannot be published")
+		}
+		if ok {
+			bindings[port] = binding
+			published = append(published, port)
+		}
+	}
+	if len(published) == 0 {
+		return nil
+	}
+
+	err := c.run(ctx, cli, published, bindings, duration)
+	if err == nil {
+		return published
+	}
+	if len(published) == 1 {
+		log.WithField("port", published[0].String()).WithField("error", err).Debug("portcheck: port is not available")
+		return nil
+	}
+
+	// A single port that is in use keeps the whole container from starting, so
+	// find out which ones are free.
+	var ready []Port
+	for _, port := range published {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := c.run(ctx, cli, []Port{port}, bindings, duration); err != nil {
+			log.WithField("port", port.String()).WithField("error", err).Debug("portcheck: port is not available")
+			continue
+		}
+		ready = append(ready, port)
+	}
+	return ready
 }
 
 // Stop ends a check, and returns false if it had already ended.
 func Stop(id string) bool {
 	mu.Lock()
-	defer mu.Unlock()
 	c, ok := checks[id]
-	if ok {
-		c.remove()
-	}
-	return ok
+	mu.Unlock()
+	return ok && c.end()
 }
 
-// Release ends all the checks that use one of the ports, so that a server can
-// start on them.
-func Release(ports []int) {
+// Reserve ends all the checks that use one of the ports, on any address, so that
+// a server can start on them. New checks leave the ports alone until the returned
+// function is called.
+func Reserve(ports []int) func() {
 	mu.Lock()
-	defer mu.Unlock()
+	var conflicts []*Check
 	for _, c := range checks {
-		if slices.ContainsFunc(c.Ports, func(r Result) bool { return r.Ready && slices.Contains(ports, r.Port.Port) }) {
-			c.remove()
+		if slices.ContainsFunc(c.uses, func(port int) bool { return slices.Contains(ports, port) }) {
+			conflicts = append(conflicts, c)
+		}
+	}
+	for _, port := range ports {
+		reserved[port]++
+	}
+	mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, c := range conflicts {
+		wg.Go(func() { c.end() })
+	}
+	wg.Wait()
+
+	return func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, port := range ports {
+			if reserved[port]--; reserved[port] <= 0 {
+				delete(reserved, port)
+			}
 		}
 	}
 }
 
-// remove deletes the containers of the check. The lock must be held.
+// RemoveLeftovers removes the containers of checks that were in progress when
+// Wings was stopped, as nothing else knows about them.
+func RemoveLeftovers(ctx context.Context) error {
+	cli, err := environment.Docker()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, removeTimeout)
+	defer cancel()
+	found, err := cli.ContainerList(ctx, client.ContainerListOptions{
+		All:     true,
+		Filters: make(client.Filters).Add("label", typeLabel+"="+typeValue),
+	})
+	if err != nil {
+		return errors.WrapIf(err, "portcheck: failed to list containers")
+	}
+	for _, item := range found.Items {
+		err = errors.Append(err, removeContainer(cli, item.ID))
+	}
+	return err
+}
+
+// end ends the check, and returns false if it had already ended. Even then it
+// removes the containers that could not be removed before.
+func (c *Check) end() bool {
+	mu.Lock()
+	first := !c.ended
+	c.ended = true
+	mu.Unlock()
+
+	c.cancel()
+	c.work.Lock()
+	defer c.work.Unlock()
+	c.remove()
+	return first
+}
+
+// remove deletes the containers of the check, and tries again later if that
+// fails. The work lock must be held.
 func (c *Check) remove() {
-	delete(checks, c.ID)
 	if c.timer != nil {
 		c.timer.Stop()
 	}
-	cli, err := environment.Docker()
-	if err != nil {
+	c.containers = slices.DeleteFunc(c.containers, func(name string) bool {
+		cli, err := environment.Docker()
+		if err == nil {
+			err = removeContainer(cli, name)
+		}
+		if err != nil {
+			log.WithField("container", name).WithField("error", err).Warn("portcheck: failed to remove container")
+		}
+		return err == nil
+	})
+	if len(c.containers) > 0 {
+		c.timer = time.AfterFunc(removeTimeout, func() { c.end() })
 		return
 	}
-	for _, id := range c.containers {
-		removeContainer(cli, id)
-	}
+	mu.Lock()
+	defer mu.Unlock()
+	delete(checks, c.ID)
 }
 
-func removeContainer(cli *client.Client, id string) {
+func removeContainer(cli *client.Client, id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
 	defer cancel()
-	if _, err := cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) && !cerrdefs.IsConflict(err) {
-		log.WithField("container_id", id).WithField("error", err).Warn("portcheck: failed to remove container")
+	_, err := cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true})
+	// It is a conflict if the container ended and Docker is removing it already.
+	if cerrdefs.IsNotFound(err) || cerrdefs.IsConflict(err) {
+		return nil
 	}
+	return errors.WithStack(err)
 }
 
 // run starts a container that answers on the ports, and returns once it does.
-func run(ctx context.Context, cli *client.Client, key string, ports []Port, duration time.Duration) (string, error) {
-	bindings, err := portBindings(ports)
-	if err != nil {
-		return "", err
-	}
-	exposed := network.PortSet{}
-	for port := range bindings {
-		exposed[port] = struct{}{}
-	}
-
+func (c *Check) run(ctx context.Context, cli *client.Client, ports []Port, bindings map[Port]network.PortBinding, duration time.Duration) error {
 	// It also ends by itself, in case Wings is stopped before it can remove it.
-	args := []string{"/wings", CommandName, "--duration", (duration + removeTimeout).String()}
+	// That has to be after the check, no matter how long the other containers take.
+	args := []string{"/wings", CommandName, "--duration", (duration + startTimeout + removeTimeout).String()}
+	exposed, published := network.PortSet{}, network.PortMap{}
 	for _, port := range ports {
-		args = append(args, port.String())
+		p, err := network.ParsePort(port.String())
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		if _, ok := exposed[p]; !ok {
+			exposed[p] = struct{}{}
+			args = append(args, port.String())
+		}
+		if !slices.Contains(published[p], bindings[port]) {
+			published[p] = append(published[p], bindings[port])
+		}
 	}
 
 	cfg := config.Get()
 	pids := int64(64)
-	created, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+	// The name is known before Docker answers, so it can always be removed.
+	name := "port-responder-" + uuid.NewString()
+	c.containers = append(c.containers, name)
+	// Docker would still create the container after a request that is canceled,
+	// and then it could not be removed yet.
+	createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
+	defer cancel()
+	_, err := cli.ContainerCreate(createCtx, client.ContainerCreateOptions{
+		Name: name,
 		Config: &container.Config{
 			Image:        imageName,
 			Entrypoint:   args,
-			Env:          []string{KeyVariable + "=" + key},
+			Env:          []string{KeyVariable + "=" + c.Key},
 			User:         "65534:65534",
 			ExposedPorts: exposed,
 			AttachStdout: true,
-			Labels:       map[string]string{"Service": "Pelican", "ContainerType": "port_responder"},
+			Labels:       map[string]string{"Service": "Pelican", typeLabel: typeValue},
 		},
 		HostConfig: &container.HostConfig{
 			AutoRemove:     true,
-			PortBindings:   bindings,
+			PortBindings:   published,
 			NetworkMode:    container.NetworkMode(cfg.Docker.Network.Mode),
 			UsernsMode:     container.UsernsMode(cfg.Docker.UsernsMode),
 			LogConfig:      cfg.Docker.ContainerLogConfig(),
@@ -224,14 +387,14 @@ func run(ctx context.Context, cli *client.Client, key string, ports []Port, dura
 		},
 	})
 	if err != nil {
-		return "", errors.WrapIf(err, "portcheck: failed to create container")
+		err = errors.WrapIf(err, "portcheck: failed to create container")
+	} else {
+		err = startAndWait(ctx, cli, name)
 	}
-
-	if err := startAndWait(ctx, cli, created.ID); err != nil {
-		removeContainer(cli, created.ID)
-		return "", err
+	if err != nil && removeContainer(cli, name) == nil {
+		c.containers = c.containers[:len(c.containers)-1]
 	}
-	return created.ID, nil
+	return err
 }
 
 func startAndWait(ctx context.Context, cli *client.Client, id string) error {
@@ -244,7 +407,10 @@ func startAndWait(ctx context.Context, cli *client.Client, id string) error {
 		return errors.WrapIf(err, "portcheck: failed to start container")
 	}
 
-	_ = stream.Conn.SetReadDeadline(time.Now().Add(readyTimeout))
+	// The connection does not end with the context by itself.
+	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
+	defer cancel()
+	defer context.AfterFunc(ctx, func() { _ = stream.Conn.SetReadDeadline(time.Now()) })()
 	// Docker puts a header of 8 bytes in front of the output.
 	if _, err := stream.Reader.Discard(8); err != nil {
 		return errors.WrapIf(err, "portcheck: container has no output")
@@ -256,32 +422,19 @@ func startAndWait(ctx context.Context, cli *client.Client, id string) error {
 	return nil
 }
 
-// portBindings publishes the ports the same way as the ones of a server.
-func portBindings(ports []Port) (network.PortMap, error) {
-	allocations := environment.Allocations{Mappings: map[string][]int{}}
-	for _, port := range ports {
-		allocations.Mappings[port.IP] = append(allocations.Mappings[port.IP], port.Port)
-	}
-	all, err := allocations.DockerBindings()
+// portBinding publishes the port the same way as one of a server. It returns
+// false if such a port would not be published.
+func portBinding(port Port) (network.PortBinding, bool, error) {
+	p, err := network.ParsePort(port.String())
 	if err != nil {
-		return nil, err
+		return network.PortBinding{}, false, errors.WithStack(err)
 	}
-
-	out := network.PortMap{}
-	for _, port := range ports {
-		p, err := network.ParsePort(port.String())
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		// The bindings of a server have both protocols, and list a port twice if it
-		// is asked for with both.
-		for _, binding := range all[p] {
-			if !slices.Contains(out[p], binding) {
-				out[p] = append(out[p], binding)
-			}
-		}
+	allocations := environment.Allocations{Mappings: map[string][]int{port.IP: {port.Port}}}
+	all, err := allocations.DockerBindings()
+	if err != nil || len(all[p]) == 0 {
+		return network.PortBinding{}, false, err
 	}
-	return out, nil
+	return all[p][0], true, nil
 }
 
 // ensureImage makes an image with nothing but the running Wings executable in it,
@@ -292,6 +445,8 @@ func ensureImage(ctx context.Context, cli *client.Client) error {
 		return err
 	}
 
+	imageMu.Lock()
+	defer imageMu.Unlock()
 	old, err := cli.ImageInspect(ctx, imageName)
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return errors.WrapIf(err, "portcheck: failed to inspect image")

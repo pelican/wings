@@ -37,6 +37,7 @@ import (
 	"github.com/pelican/wings/internal/cron"
 	"github.com/pelican/wings/internal/database"
 	"github.com/pelican/wings/internal/network"
+	"github.com/pelican/wings/internal/portcheck"
 	"github.com/pelican/wings/loggers/cli"
 	"github.com/pelican/wings/remote"
 	"github.com/pelican/wings/router"
@@ -198,6 +199,10 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	if err := environment.ConfigureDocker(cmd.Context()); err != nil {
 		log.WithField("error", err).Fatal("failed to configure docker environment")
 		return
+	}
+
+	if err := portcheck.RemoveLeftovers(cmd.Context()); err != nil {
+		log.WithField("error", err).Warn("failed to remove containers of earlier port checks")
 	}
 
 	if err := config.WriteToDisk(config.Get()); err != nil {

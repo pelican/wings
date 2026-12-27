@@ -34,7 +34,12 @@ func respond(t *testing.T, ports ...Port) {
 	ctx, cancel := context.WithCancel(context.Background())
 	r, w := io.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- Respond(ctx, "key", ports, w) }()
+	go func() {
+		err := Respond(ctx, "key", ports, w)
+		_ = w.CloseWithError(err)
+		done <- err
+	}()
+	t.Cleanup(cancel)
 	line, err := bufio.NewReader(r).ReadString('\n')
 	require.NoError(t, err)
 	require.Equal(t, readyLine+"\n", line)

@@ -63,6 +63,10 @@ func postPortCheck(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"error": "Ports cannot be checked on this machine."})
 		return
 	}
+	if errors.Is(err, portcheck.ErrInterrupted) {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "A server is starting on one of the ports."})
+		return
+	}
 	if err != nil {
 		middleware.CaptureAndAbort(c, err)
 		return

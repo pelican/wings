@@ -105,6 +105,13 @@ func (e *Environment) Start(ctx context.Context) error {
 		return errors.WrapIf(err, "environment/docker: failed to run pre-boot process")
 	}
 
+	// A port check may be answering on the ports of this server.
+	var ports []int
+	for _, mapped := range e.Configuration.Allocations().Mappings {
+		ports = append(ports, mapped...)
+	}
+	defer portcheck.Reserve(ports)()
+
 	// If we cannot start & attach to the container in 30 seconds something has gone
 	// quite sideways, and we should stop trying to avoid a hanging situation.
 	actx, cancel := context.WithTimeout(ctx, time.Second*30)
@@ -120,13 +127,6 @@ func (e *Environment) Start(ctx context.Context) error {
 	if err := e.Attach(actx); err != nil {
 		return errors.WrapIf(err, "environment/docker: failed to attach to container")
 	}
-
-	// A port check may be answering on the ports of this server.
-	var ports []int
-	for _, mapped := range e.Configuration.Allocations().Mappings {
-		ports = append(ports, mapped...)
-	}
-	portcheck.Release(ports)
 
 	if _, err := e.client.ContainerStart(actx, e.Id, client.ContainerStartOptions{}); err != nil {
 		return errors.WrapIf(err, "environment/docker: failed to start container")
