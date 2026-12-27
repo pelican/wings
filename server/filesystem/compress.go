@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"maps"
 	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +27,9 @@ type extractOptions struct {
 	// src is the archive being read, when it is a file in the server. A
 	// single-file decompression never writes over it.
 	src os.FileInfo
+	// Only transfers restore directory modes. A user unpacking an archive
+	// should not change permissions on existing directories.
+	dirModes map[string]os.FileMode
 }
 
 // CompressFiles compresses all the files matching the given paths in the
@@ -469,6 +474,9 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractOptions) er
 			if err := fs.mkdirAll(p, 0o755); err != nil {
 				return errors.Wrap(err, "server/filesystem: decompress: failed to create directory")
 			}
+			if opts.dirModes != nil && cleanedName != "." {
+				opts.dirModes[normalize(p)] = f.Mode() & (os.ModePerm | os.ModeSetgid | os.ModeSticky)
+			}
 			return nil
 		}
 		if f.Mode()&os.ModeSymlink != 0 {
@@ -561,7 +569,8 @@ func ensureNoSymlinkParent(root *os.Root, dir string, entry string) error {
 	return nil
 }
 
-// ExtractStreamUnsafe .
+// ExtractStreamUnsafe unpacks a server transfer and restores directory modes
+// after writing the contents, so read-only directories can still be populated.
 func (fs *Filesystem) ExtractStreamUnsafe(ctx context.Context, dir string, r io.Reader) error {
 	format, input, err := archives.Identify(ctx, "archive.tar.gz", r)
 	if err != nil {
@@ -570,9 +579,28 @@ func (fs *Filesystem) ExtractStreamUnsafe(ctx context.Context, dir string, r io.
 		}
 		return err
 	}
-	return fs.extractStream(ctx, extractOptions{
-		dir:    dir,
-		format: format,
-		r:      input,
-	})
+	modes := make(map[string]os.FileMode)
+	if err := fs.extractStream(ctx, extractOptions{dir: dir, format: format, r: input, dirModes: modes}); err != nil {
+		return err
+	}
+
+	root, err := fs.openRoot()
+	if err != nil {
+		return err
+	}
+	// A parent's path is a prefix of each child's, so reverse lexical order
+	// applies a restrictive parent mode only after all of its children.
+	for _, p := range slices.Backward(slices.Sorted(maps.Keys(modes))) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Chmod follows symlinks. Check the directory itself as well as its parents.
+		if err := checkSymlinkedParent(root, p); err != nil {
+			return err
+		}
+		if err := fs.Chmod(p, modes[p]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
