@@ -16,6 +16,7 @@ import (
 	"github.com/pelican/wings/internal/updater"
 	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/router/middleware"
+	"github.com/pelican/wings/server"
 	"github.com/pelican/wings/system"
 )
 
@@ -102,7 +103,8 @@ func postSystemUpdate(c *gin.Context) {
 		return
 	}
 
-	if work.InBackground() {
+	manager := middleware.ExtractManager(c)
+	if work.InBackground() || isProtected(manager) {
 		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "Wings can not update while it is working on a server."})
 		return
 	}
@@ -111,7 +113,7 @@ func postSystemUpdate(c *gin.Context) {
 	go func() {
 		logger := log.WithFields(log.Fields{"current_version": system.Version, "latest_version": latest})
 		logger.Info("updating Wings at the request of the Panel")
-		if err := update(u, latest); err != nil {
+		if err := update(u, latest, manager); err != nil {
 			logger.WithField("error", err).Error("failed to update Wings")
 			updating.Store(false)
 			return
@@ -125,7 +127,7 @@ func postSystemUpdate(c *gin.Context) {
 
 // update downloads a release and replaces the current binary with it once nothing
 // is running that a restart would interrupt. No new work is accepted from then on.
-func update(u wingsUpdater, tag string) error {
+func update(u wingsUpdater, tag string, manager *server.Manager) error {
 	ctx, cancel := context.WithTimeout(context.Background(), updateTimeout)
 	defer cancel()
 
@@ -133,7 +135,7 @@ func update(u wingsUpdater, tag string) error {
 	if err != nil {
 		return err
 	}
-	for deadline := time.Now().Add(updateIdleTimeout); !work.Stop(); {
+	for deadline := time.Now().Add(updateIdleTimeout); isProtected(manager) || !work.Stop(); {
 		if time.Now().After(deadline) {
 			_ = os.Remove(path)
 			return errUpdateBusy
@@ -146,4 +148,11 @@ func update(u wingsUpdater, tag string) error {
 		return err
 	}
 	return nil
+}
+
+// isProtected reports whether a server is being installed, transferred or restored.
+// A server stays marked as transferring after a transfer that could not be cleaned
+// up, so that it can't start. That mark is lost when Wings restarts.
+func isProtected(manager *server.Manager) bool {
+	return manager.Find((*server.Server).IsInProtectedState) != nil
 }

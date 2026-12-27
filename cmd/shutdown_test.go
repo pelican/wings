@@ -32,7 +32,7 @@ func TestShutdownOnSignalSavesStatesAndStopsServer(t *testing.T) {
 
 	signals := make(chan os.Signal, 1)
 	done := make(chan struct{})
-	go shutdownOnSignal(signals, server.NewEmptyManager(nil), srv, done)
+	go shutdownOnSignal(signals, nil, server.NewEmptyManager(nil), srv, done)
 	signals <- syscall.SIGTERM
 
 	select {
@@ -64,21 +64,24 @@ func TestShutdownOnSignalRestartsOnlyWhenAsked(t *testing.T) {
 	t.Cleanup(func() { restartRequested.Store(false) })
 
 	for name, tc := range map[string]struct {
-		signals []os.Signal
-		restart bool
+		stop, restart, expected bool
 	}{
-		"stop":                  {[]os.Signal{syscall.SIGTERM}, false},
-		"restart":               {[]os.Signal{restartSignal{}}, true},
-		"stop while restarting": {[]os.Signal{restartSignal{}, syscall.SIGTERM}, false},
+		"stop":                  {stop: true},
+		"restart":               {restart: true, expected: true},
+		"stop while restarting": {stop: true, restart: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			restartRequested.Store(false)
-			signals := make(chan os.Signal, len(tc.signals))
-			for _, s := range tc.signals {
-				signals <- s
+			signals := make(chan os.Signal, 1)
+			restart := make(chan struct{}, 1)
+			if tc.stop {
+				signals <- syscall.SIGTERM
 			}
-			shutdownOnSignal(signals, server.NewEmptyManager(nil), &http.Server{}, make(chan struct{}))
-			require.Equal(t, tc.restart, restartRequested.Load())
+			if tc.restart {
+				restart <- struct{}{}
+			}
+			shutdownOnSignal(signals, restart, server.NewEmptyManager(nil), &http.Server{}, make(chan struct{}))
+			require.Equal(t, tc.expected, restartRequested.Load())
 		})
 	}
 }

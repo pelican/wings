@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"emperror.dev/errors"
@@ -23,6 +24,7 @@ import (
 	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/environment"
 	"github.com/pelican/wings/events"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/remote"
 	"github.com/pelican/wings/server/filesystem"
 	"github.com/pelican/wings/system"
@@ -39,6 +41,9 @@ type Server struct {
 
 	emitterLock sync.Mutex
 	powerLock   *system.Locker
+
+	// Set while a start after a crash waits because Wings is about to restart.
+	startPending atomic.Bool
 
 	// lifecycleMu makes the check-and-set for the installing, transferring and
 	// restoring states one atomic step, so that only one of them can start at a
@@ -465,7 +470,10 @@ func (s *Server) OnStateChange() {
 	if (prevState == environment.ProcessStartingState || prevState == environment.ProcessRunningState) && s.Environment.State() == environment.ProcessOfflineState {
 		s.Log().Info("detected server as entering a crashed state; running crash handler")
 
+		// Counted from here, so that Wings doesn't restart before the server has.
+		done, _ := work.Begin()
 		go func(server *Server) {
+			defer done()
 			if err := server.handleServerCrash(); err != nil {
 				if IsTooFrequentCrashError(err) {
 					server.Log().Info("did not restart server after crash; occurred too soon after the last")

@@ -120,3 +120,13 @@ func TestIsNewer(t *testing.T) {
 		require.Equal(t, tc.newer, IsNewer(tc.tag, tc.current), "%s from %s", tc.tag, tc.current)
 	}
 }
+
+func TestClientRefusesRedirectsWithoutHTTPS(t *testing.T) {
+	srv := httptest.NewServer(http.RedirectHandler("http://127.0.0.1/", http.StatusFound))
+	t.Cleanup(srv.Close)
+	res, err := client.Get(srv.URL)
+	if err == nil {
+		_ = res.Body.Close()
+	}
+	require.ErrorContains(t, err, "without HTTPS")
+}

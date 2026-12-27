@@ -287,6 +287,11 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	if h.ro {
 		return sftp.ErrSSHFxOpUnsupported
 	}
+	done, ok := work.Begin()
+	if !ok {
+		return sftp.ErrSSHFxFailure
+	}
+	defer done()
 	l := h.logger.WithField("source", request.Filepath)
 	if request.Target != "" {
 		l = l.WithField("target", request.Target)

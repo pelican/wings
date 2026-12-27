@@ -32,6 +32,15 @@ const (
 var client = &http.Client{
 	Transport: http.DefaultTransport.(*http.Transport).Clone(),
 	Timeout:   15 * time.Minute,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" {
+			return errors.New("updater: refused a redirect to an address without HTTPS")
+		}
+		if len(via) >= 10 {
+			return errors.New("updater: too many redirects")
+		}
+		return nil
+	},
 }
 
 // Updater downloads releases of a GitHub repository.

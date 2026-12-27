@@ -35,7 +35,7 @@ func (u *fakeUpdater) Replace(path string) error {
 
 // newUpdateTest returns a handler with a running version of 1.0.0, a function
 // that requests an update, and a channel that receives when Wings restarts.
-func newUpdateTest(t *testing.T, u *fakeUpdater) (func(token string) *httptest.ResponseRecorder, chan struct{}) {
+func newUpdateTest(t *testing.T, u *fakeUpdater, servers ...*server.Server) (func(token string) *httptest.ResponseRecorder, chan struct{}) {
 	t.Helper()
 	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
 	require.NoError(t, err)
@@ -58,6 +58,7 @@ func newUpdateTest(t *testing.T, u *fakeUpdater) (func(token string) *httptest.R
 	})
 
 	manager := server.NewEmptyManager(nil)
+	manager.Put(servers)
 	handler := Configure(manager, nil)
 	return func(token string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPost, "/api/system/update", nil)
@@ -133,4 +134,16 @@ func TestPostSystemUpdateResumesWorkAfterFailure(t *testing.T) {
 	require.True(t, ok)
 	done()
 	require.Empty(t, restarted)
+}
+
+// A server that is still marked as transferring after a failed transfer would be
+// able to start once Wings has restarted.
+func TestPostSystemUpdateIsRefusedWhileServerIsProtected(t *testing.T) {
+	s, err := server.New(nil)
+	require.NoError(t, err)
+	s.SetTransferring(true)
+	u := &fakeUpdater{latest: "v1.1.0"}
+	request, _ := newUpdateTest(t, u, s)
+	require.Equal(t, http.StatusConflict, request("secret").Code)
+	require.Empty(t, u.replaced)
 }

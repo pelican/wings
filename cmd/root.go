@@ -414,14 +414,9 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	// Closed once the graceful shutdown has finished, so the process does not exit
 	// while requests are still being drained.
 	shutdownComplete := make(chan struct{})
-	go shutdownOnSignal(signals, manager, s, shutdownComplete)
-	router.OnUpdated(func() {
-		// When it is full, Wings has already been asked to stop.
-		select {
-		case signals <- restartSignal{}:
-		default:
-		}
-	})
+	restart := make(chan struct{}, 1)
+	go shutdownOnSignal(signals, restart, manager, s, shutdownComplete)
+	router.OnUpdated(func() { restart <- struct{}{} })
 
 	profile, _ := cmd.Flags().GetBool("pprof")
 	if profile {
@@ -485,12 +480,6 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	<-shutdownComplete
 }
 
-// restartSignal asks shutdownOnSignal to start Wings again once it has stopped.
-type restartSignal struct{}
-
-func (restartSignal) Signal()        {}
-func (restartSignal) String() string { return "restart" }
-
 // restartRequested is set when Wings has to start again after it has stopped.
 var restartRequested atomic.Bool
 
@@ -506,12 +495,19 @@ func restartProcess() {
 	log.WithField("error", err).Fatal("failed to restart Wings")
 }
 
-// shutdownOnSignal waits for a signal, then saves the state of every server and
-// stops the HTTP server, which returns from Serve so that Wings can exit.
-func shutdownOnSignal(signals chan os.Signal, manager *server.Manager, srv *http.Server, done chan<- struct{}) {
+// shutdownOnSignal waits for a signal, or for a request to restart, then saves the
+// state of every server and stops the HTTP server, which returns from Serve so that
+// Wings can exit or start again.
+func shutdownOnSignal(signals chan os.Signal, restart <-chan struct{}, manager *server.Manager, srv *http.Server, done chan<- struct{}) {
 	defer close(done)
-	sig := <-signals
-	log.WithField("signal", sig.String()).Info("received signal, shutting down")
+	restarting := false
+	select {
+	case sig := <-signals:
+		log.WithField("signal", sig.String()).Info("received signal, shutting down")
+	case <-restart:
+		log.Info("restarting")
+		restarting = true
+	}
 	if err := manager.PersistStates(); err != nil {
 		log.WithField("error", err).Warn("failed to persist server states to disk")
 	}
@@ -521,7 +517,7 @@ func shutdownOnSignal(signals chan os.Signal, manager *server.Manager, srv *http
 		log.WithField("error", err).Warn("failed to stop the HTTP server cleanly")
 		_ = srv.Close()
 	}
-	if _, ok := sig.(restartSignal); ok {
+	if restarting {
 		// Don't start again if Wings was asked to stop in the meantime. From here on
 		// a signal stops the process right away, so that none is missed.
 		signal.Stop(signals)

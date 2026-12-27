@@ -240,6 +240,10 @@ func (m *Manager) PersistStates() error {
 	states := map[string]string{}
 	for _, s := range m.All() {
 		states[s.ID()] = s.Environment.State()
+		if s.startPending.Load() {
+			// Wings starts the server when it is back.
+			states[s.ID()] = environment.ProcessRunningState
+		}
 	}
 	data, err := json.Marshal(states)
 	if err != nil {
