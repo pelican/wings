@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,7 @@ var backupStoreIdleTimeout = 2 * time.Minute
 var backupStores = &backupStoreTracker{running: make(map[string]*backupStore)}
 
 type backupStore struct {
+	// Nil while the backup is being deleted, there is no download then.
 	cancel  context.CancelFunc
 	done    chan struct{}
 	stopped bool
@@ -54,7 +56,9 @@ func (t *backupStoreTracker) add(path string, cancel context.CancelFunc) func() 
 	s := &backupStore{cancel: cancel, done: make(chan struct{})}
 	t.running[path] = s
 	return func() bool {
-		cancel()
+		if cancel != nil {
+			cancel()
+		}
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		delete(t.running, path)
@@ -70,15 +74,17 @@ func (t *backupStoreTracker) stop(path string) (release func() bool, stopped boo
 		t.mu.Lock()
 		s, ok := t.running[path]
 		if !ok {
-			release = t.add(path, func() {})
+			release = t.add(path, nil)
 			t.mu.Unlock()
 			return release, stopped
 		}
 		s.stopped = true
 		t.mu.Unlock()
-		s.cancel()
+		if s.cancel != nil {
+			s.cancel()
+			stopped = true
+		}
 		<-s.done
-		stopped = true
 	}
 }
 
@@ -121,7 +127,7 @@ func postStoreBackup(c *gin.Context) {
 		return
 	}
 	// Not before it is registered, or a download that just finished is replaced.
-	if _, err := os.Stat(b.Path()); err == nil {
+	if _, _, err := backup.LocateLocal(client, backupUuid, serverUuid); err == nil {
 		finish()
 		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "This backup already exists on this node."})
 		return
@@ -156,10 +162,10 @@ func postStoreBackup(c *gin.Context) {
 	c.Status(http.StatusAccepted)
 }
 
-// storeBackup downloads the archive at url to the path of the given backup. The
+// storeBackup downloads the archive at downloadUrl to the path of the given backup. The
 // file only gets its final name once all of it has arrived and was checked, and
 // nothing is left behind on an error.
-func storeBackup(ctx context.Context, client *http.Client, url, checksum string, b *backup.LocalBackup) (ad *backup.ArchiveDetails, err error) {
+func storeBackup(ctx context.Context, client *http.Client, downloadUrl, checksum string, b *backup.LocalBackup) (ad *backup.ArchiveDetails, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -167,13 +173,13 @@ func storeBackup(ctx context.Context, client *http.Client, url, checksum string,
 	idle := time.AfterFunc(backupStoreIdleTimeout, cancel)
 	defer idle.Stop()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadUrl, nil)
 	if err != nil {
 		return nil, err
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, withoutUrlQuery(err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -243,6 +249,16 @@ func createPartialBackup(path string) (f *os.File, err error) {
 		}
 	}
 	return nil, err
+}
+
+// withoutUrlQuery removes the query from the URL in an error of the HTTP client.
+// It has the token for the download, which should not end up in the logs.
+func withoutUrlQuery(err error) error {
+	var e *url.Error
+	if errors.As(err, &e) {
+		e.URL, _, _ = strings.Cut(e.URL, "?")
+	}
+	return err
 }
 
 type readerFunc func(p []byte) (int, error)

@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/pelican/wings/remote"
+	"github.com/pelican/wings/server/backup"
 )
 
 type backupStoreTestClient struct {
@@ -213,12 +214,46 @@ func TestBackupStoreTracker(t *testing.T) {
 	if _, ok := tracker.start("a", func() {}); ok {
 		t.Fatal("expected no new download during the deletion")
 	}
+	waited := make(chan bool, 1)
+	go func() {
+		release, stopped := tracker.stop("a")
+		release()
+		waited <- stopped
+	}()
+	time.Sleep(20 * time.Millisecond)
 	release()
+	if <-waited {
+		t.Fatal("expected a second deletion not to count the first one as a download")
+	}
 	finish, ok = tracker.start("a", func() {})
 	if !ok {
 		t.Fatal("expected a new download after the deletion")
 	}
 	if finish() {
 		t.Fatal("expected a download that nobody stopped")
+	}
+}
+
+// A backup that is still where older versions of Wings kept it is here already.
+func TestPostStoreBackupLegacyLocation(t *testing.T) {
+	dir := setBackupDirectory(t)
+	setBackupRestoreAllowlist(t, []string{"127.0.0.1"})
+	if err := os.WriteFile(filepath.Join(dir, downloadTestBackup+".tar.gz"), gzipped(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := backupStoreTestClient{status: make(chan remote.BackupRequest, 1)}
+	if w := storeTestBackup(t, client, "http://127.0.0.1:1/", ""); w.Code != http.StatusConflict {
+		t.Fatalf("expected a backup that is already here to be refused, got %d", w.Code)
+	}
+}
+
+func TestStoreBackupErrorHasNoToken(t *testing.T) {
+	setBackupDirectory(t)
+	other := httptest.NewServer(http.NotFoundHandler())
+	other.Close()
+	b := backup.NewLocal(nil, downloadTestBackup, keptTestServer, "")
+	_, err := storeBackup(context.Background(), other.Client(), other.URL+"/download/backup?token=secret", "", b)
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "/download/backup") {
+		t.Fatalf("expected an error without the token, got %v", err)
 	}
 }
