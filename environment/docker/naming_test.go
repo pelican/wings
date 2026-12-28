@@ -6,17 +6,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/environment"
 	"github.com/pelican/wings/events"
+	"github.com/pelican/wings/remote"
 	"github.com/pelican/wings/system"
 )
 
@@ -71,9 +75,14 @@ type fakeDocker struct {
 	filters   string
 	all       string
 	removed   []string
+	stats     []string
+	stopped   []string
+	mu        sync.Mutex
 }
 
 func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	switch {
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/json"):
@@ -84,7 +93,13 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"message":"failed"}`))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(f.containers)
+		list := slices.Clone(f.containers)
+		for i := range list {
+			if list[i].Names == nil {
+				list[i].Names = []string{"/Survival-51e52c43"}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(list)
 		if f.onList != nil {
 			f.onList()
 		}
@@ -98,6 +113,16 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(container.InspectResponse{ID: ref, Created: f.createdAt, State: &container.State{Running: running}})
+	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/stats"):
+		f.stats = append(f.stats, r.URL.Path)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/create"):
+		f.containers = append(f.containers, container.Summary{ID: "created", Names: []string{"/" + r.URL.Query().Get("name")}})
+		f.running["created"] = false
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"Id":"created"}`))
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/stop"):
+		f.stopped = append(f.stopped, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodDelete:
 		ref := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		f.removed = append(f.removed, ref)
@@ -188,6 +213,91 @@ func TestContainerRef(t *testing.T) {
 		_, err := newFakeEnvironment(t, f).containerRef(context.Background())
 		require.Error(t, err)
 	})
+
+	t.Run("ignores labeled containers of other servers", func(t *testing.T) {
+		f := &fakeDocker{containers: []container.Summary{
+			{ID: "other", Names: []string{"/7a1f0000-0000-4000-8000-000000000001"}, State: container.StateRunning},
+			{ID: "unrelated", Names: []string{"/database"}, State: container.StateRunning},
+			{ID: "own", Names: []string{"/" + testUuid}, State: container.StateExited},
+		}}
+		e := newFakeEnvironment(t, f)
+		ref, err := e.containerRef(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "own", ref)
+
+		refs, err := e.containerRefs(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, []string{"own", testUuid}, refs)
+	})
+}
+
+// TestContainerRefListFailure checks which container is used when containers
+// cannot be listed.
+func TestContainerRefListFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		known    string
+		running  map[string]bool
+		expected string
+	}{
+		{"last known container", "known", map[string]bool{"known": true, testUuid: true}, "known"},
+		{"running uuid named container", "", map[string]bool{testUuid: true}, testUuid},
+		{"last known container was removed", "known", map[string]bool{testUuid: true}, testUuid},
+		{"stopped uuid named container may be a leftover", "", map[string]bool{testUuid: false}, ""},
+		{"no container", "known", nil, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newFakeEnvironment(t, &fakeDocker{listStatus: http.StatusInternalServerError, running: tt.running})
+			e.containerID = tt.known
+			ref, err := e.containerRef(context.Background())
+			require.Equal(t, tt.expected, ref)
+			require.Equal(t, tt.expected == "", err != nil)
+		})
+	}
+}
+
+// TestListFailureSupervision checks that a server can still be stopped, and its
+// resources polled, when containers cannot be listed.
+func TestListFailureSupervision(t *testing.T) {
+	config.Set(&config.Configuration{AuthenticationToken: "test"})
+
+	f := &fakeDocker{listStatus: http.StatusInternalServerError, running: map[string]bool{"known": true}}
+	e := newFakeEnvironment(t, f)
+	e.st = system.NewAtomicString(environment.ProcessRunningState)
+	e.emitter = events.NewBus()
+	e.meta.Stop.Type = remote.ProcessStopNativeStop
+	e.containerID = "known"
+
+	require.NoError(t, e.pollResources(context.Background(), "known"))
+	require.Len(t, f.stats, 1)
+	require.Contains(t, f.stats[0], "/containers/known/stats")
+
+	require.NoError(t, e.Stop(context.Background()))
+	require.Len(t, f.stopped, 1)
+	require.Contains(t, f.stopped[0], "/containers/known/stop")
+}
+
+// TestCreateConcurrently checks that overlapping calls create one container.
+func TestCreateConcurrently(t *testing.T) {
+	cfg := &config.Configuration{AuthenticationToken: "test"}
+	cfg.Docker.ContainerNaming = config.ContainerNamingName
+	config.Set(cfg)
+
+	f := &fakeDocker{running: map[string]bool{}}
+	e := newFakeEnvironment(t, f)
+	e.meta = &Metadata{Image: "~test", Name: "Survival"}
+	e.emitter = events.NewBus()
+	var settings environment.Settings
+	require.NoError(t, json.Unmarshal([]byte(`{"Allocations":{"default":{"ip":"127.0.0.1","port":0}}}`), &settings))
+	e.Configuration = environment.NewConfiguration(settings, nil)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { assert.NoError(t, e.Create()) })
+	}
+	wg.Wait()
+	require.Len(t, f.containers, 1)
+	require.Equal(t, "created", e.containerID)
 }
 
 // TestContainerInspectReplaced checks that a container that is replaced between

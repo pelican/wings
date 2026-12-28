@@ -90,6 +90,7 @@ func (e *Environment) Attach(ctx context.Context) error {
 	}
 	stream := &st.HijackedResponse
 	e.SetStream(stream)
+	e.setContainerID(ref)
 
 	go func() {
 		// Don't use the context provided to the function, that'll cause the polling to
@@ -111,7 +112,7 @@ func (e *Environment) Attach(ctx context.Context) error {
 		}()
 
 		go func() {
-			if err := e.pollResources(pollCtx); err != nil {
+			if err := e.pollResources(pollCtx, ref); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					e.log().WithField("error", err).Error("error during environment resource polling")
 				} else {
@@ -281,6 +282,11 @@ func (e *Environment) InSituUpdate() error {
 // currently available for it. If the container already exists it will be
 // returned.
 func (e *Environment) Create() error {
+	// Two containers with different names do not conflict in Docker, so the check for an
+	// existing container and creating one must not overlap with another call.
+	e.createMu.Lock()
+	defer e.createMu.Unlock()
+
 	ctx := context.Background()
 
 	// If the container already exists don't hit the user with an error, just return
@@ -446,16 +452,17 @@ func (e *Environment) Create() error {
 		NetworkingConfig: netConf,
 		Name:             name,
 	}
-	_, err = e.client.ContainerCreate(ctx, opts)
+	res, err := e.client.ContainerCreate(ctx, opts)
 	if name != e.Id && errdefs.IsConflict(err) {
 		// The short UUID in the name is not guaranteed to be unique, the full one is.
 		e.log().WithField("name", name).Warn("container name is already in use, using the server uuid instead")
 		opts.Name = e.Id
-		_, err = e.client.ContainerCreate(ctx, opts)
+		res, err = e.client.ContainerCreate(ctx, opts)
 	}
 	if err != nil {
 		return errors.Wrap(err, "environment/docker: failed to create container")
 	}
+	e.setContainerID(res.ID)
 
 	return nil
 }

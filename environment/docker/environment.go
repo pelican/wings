@@ -52,6 +52,13 @@ type Environment struct {
 	// Holds the stats stream used by the polling commands so that we can easily close it out.
 	stats io.ReadCloser
 
+	// containerID is the reference of the container that was last created or attached to,
+	// used when containers cannot be listed, see containerRef. Guarded by mu.
+	containerID string
+
+	// createMu prevents concurrent Create calls from each creating a container.
+	createMu sync.Mutex
+
 	emitter *events.Bus
 
 	logCallbackMx sync.Mutex

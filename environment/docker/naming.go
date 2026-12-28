@@ -3,6 +3,7 @@ package docker
 import (
 	"context"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,7 +35,7 @@ func containerName(naming string, name string, uuid string) string {
 	}
 
 	// The short UUID keeps names unique when servers share the same name.
-	suffix := "-" + uuid[:8]
+	suffix := containerNameSuffix(uuid)
 
 	// Only ASCII characters are left after replacing the invalid ones, so the
 	// name can be safely cut at any byte.
@@ -48,6 +49,26 @@ func containerName(naming string, name string, uuid string) string {
 	return name + suffix
 }
 
+// containerNameSuffix returns what the name of a container that is named after its
+// server ends with.
+func containerNameSuffix(uuid string) string {
+	return "-" + uuid[:min(8, len(uuid))]
+}
+
+// ownsContainer returns whether a container with the label of this environment's
+// server also has a name Wings gives to the containers of that server.
+//
+// The label alone is not enough. Versions of Wings without it copied any label set
+// in the server configuration, so a container they created for one server can hold
+// the UUID of another. Those containers are always named after the UUID of the
+// server they belong to.
+func (e *Environment) ownsContainer(c container.Summary) bool {
+	return slices.ContainsFunc(c.Names, func(name string) bool {
+		name = strings.TrimPrefix(name, "/")
+		return name == e.Id || strings.HasSuffix(name, containerNameSuffix(e.Id))
+	})
+}
+
 // labeledContainers returns the containers, running or not, that were created
 // for this environment's server.
 func (e *Environment) labeledContainers(ctx context.Context) ([]container.Summary, error) {
@@ -58,7 +79,38 @@ func (e *Environment) labeledContainers(ctx context.Context) ([]container.Summar
 	if err != nil {
 		return nil, errors.Wrap(err, "environment/docker: failed to look up container")
 	}
-	return res.Items, nil
+	return slices.DeleteFunc(res.Items, func(c container.Summary) bool {
+		return !e.ownsContainer(c)
+	}), nil
+}
+
+// setContainerID remembers the container that was created or attached to.
+func (e *Environment) setContainerID(id string) {
+	e.mu.Lock()
+	e.containerID = id
+	e.mu.Unlock()
+}
+
+// containerRefWithoutList returns the reference of this environment's container
+// without listing containers, or false if that is not possible.
+func (e *Environment) containerRefWithoutList(ctx context.Context) (string, bool) {
+	e.mu.RLock()
+	id := e.containerID
+	e.mu.RUnlock()
+
+	if id != "" {
+		if _, err := e.client.ContainerInspect(ctx, id, client.ContainerInspectOptions{}); err == nil {
+			return id, true
+		}
+	}
+
+	// A stopped container with this name can be a leftover, while the current one has
+	// another name and is still running, so only a running one is certain.
+	res, err := e.client.ContainerInspect(ctx, e.Id, client.ContainerInspectOptions{})
+	if err == nil && res.Container.State != nil && res.Container.State.Running {
+		return res.Container.ID, true
+	}
+	return "", false
 }
 
 // containerRef returns the reference to use for this environment's container in
@@ -69,10 +121,16 @@ func (e *Environment) labeledContainers(ctx context.Context) ([]container.Summar
 // container either, Docker responds with the usual "not found" error.
 //
 // A failed lookup must not be treated as a missing container, otherwise a server
-// that is still running could be considered offline.
+// that is still running could be considered offline. Stopping a server must not
+// depend on listing containers either, so the last known container is used instead
+// if it still exists.
 func (e *Environment) containerRef(ctx context.Context) (string, error) {
 	containers, err := e.labeledContainers(ctx)
 	if err != nil {
+		if ref, ok := e.containerRefWithoutList(ctx); ok {
+			e.log().WithField("error", err).Warn("failed to list containers, using the last known one")
+			return ref, nil
+		}
 		return "", err
 	}
 	if len(containers) == 0 {

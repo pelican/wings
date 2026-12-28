@@ -92,8 +92,11 @@ type DockerConfiguration struct {
 	// other Docker tools. A change to this setting, or to the name of a server, applies
 	// the next time that server is started.
 	//
-	// Versions of Wings without this setting cannot find containers that are named after
-	// their server, so stop all servers before downgrading.
+	// Versions of Wings without this setting cannot find or remove containers that are
+	// named after their server. Before downgrading, stop all servers and then remove their
+	// containers, which does not affect server files:
+	//
+	//	docker ps -aq --filter label=pelican.server.uuid | xargs -r docker rm
 	ContainerNaming string `default:"uuid" json:"container_naming" yaml:"container_naming"`
 
 	// Registries .

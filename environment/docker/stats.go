@@ -33,8 +33,9 @@ func (e *Environment) Uptime(ctx context.Context) (int64, error) {
 }
 
 // Attach to the instance and then automatically emit an event whenever the resource usage for the
-// server process changes.
-func (e *Environment) pollResources(ctx context.Context) error {
+// server process changes. The reference is that of the container that was attached to, so that
+// polling does not depend on looking it up again.
+func (e *Environment) pollResources(ctx context.Context, ref string) error {
 	if e.st.Load() == environment.ProcessOfflineState {
 		return errors.New("cannot enable resource polling on a stopped server")
 	}
@@ -42,10 +43,6 @@ func (e *Environment) pollResources(ctx context.Context) error {
 	e.log().Info("starting resource polling for container")
 	defer e.log().Debug("stopped resource polling for container")
 
-	ref, err := e.containerRef(ctx)
-	if err != nil {
-		return err
-	}
 	stats, err := e.client.ContainerStats(ctx, ref, client.ContainerStatsOptions{Stream: true})
 	if err != nil {
 		return err
