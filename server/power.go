@@ -46,6 +46,17 @@ func (pa PowerAction) IsStart() bool {
 // that is still booting the server before terminating without the power lock.
 var terminateBootWait = 30 * time.Second
 
+// maxStopDuration is how long a stop or restart waits for the server to shut down
+// before it is killed.
+const maxStopDuration = 10 * time.Minute
+
+// signalTimeout turns the seconds of a request into the time a server gets to shut
+// down after a signal. Zero means the default.
+func signalTimeout(seconds int) time.Duration {
+	// Compared as seconds, a huge number would overflow a time.Duration.
+	return time.Duration(min(max(seconds, 0), int(maxStopDuration/time.Second))) * time.Second
+}
+
 // isBooting reports whether the server process is offline or starting. When the
 // power lock is held in one of these states, a start or restart is running its
 // pre-boot steps or creating and starting the container.
@@ -108,6 +119,14 @@ func (s *Server) lifecycleBusyError() error {
 // function rather than making direct calls to the start/stop/restart functions on the
 // environment struct.
 func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error {
+	return s.HandlePowerActionWithStopTimeout(action, 0, waitSeconds...)
+}
+
+// HandlePowerActionWithStopTimeout is HandlePowerAction with the number of seconds
+// that a server gets to shut down when it is stopped using a signal, before it is
+// killed. This applies to a stop and a restart. The default of 10 seconds is used
+// when it is not more than 0, and it is limited to maxStopDuration.
+func (s *Server) HandlePowerActionWithStopTimeout(action PowerAction, stopTimeout int, waitSeconds ...int) error {
 	if s.IsInstalling() || s.IsTransferring() || s.IsRestoring() {
 		if s.IsRestoring() {
 			return ErrServerIsRestoring
@@ -210,7 +229,7 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 	case PowerActionRestart:
 		// We're specifically waiting for the process to be stopped here, otherwise the lock is
 		// released too soon, and you can rack up all sorts of issues.
-		if err := s.Environment.WaitForStop(s.Context(), time.Minute*10, true); err != nil {
+		if err := s.Environment.WaitForStop(s.Context(), maxStopDuration, true, signalTimeout(stopTimeout)); err != nil {
 			// Even timeout errors should be bubbled back up the stack. If the process didn't stop
 			// nicely, but the terminate argument was passed then the server is stopped without an
 			// error being returned.

@@ -67,7 +67,7 @@ type ProcessEnvironment interface {
 	// will be terminated depending on the value of the second argument. If the context
 	// provided is canceled the underlying wait conditions will be stopped and the
 	// entire loop will be ended (potentially without stopping or terminating).
-	WaitForStop(ctx context.Context, duration time.Duration, terminate bool) error
+	WaitForStop(ctx context.Context, duration time.Duration, terminate bool, signalTimeout ...time.Duration) error
 
 	// Terminate stops a running server instance using the provided signal. This function
 	// is a no-op if the server is already stopped.

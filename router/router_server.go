@@ -89,6 +89,9 @@ func postServerPower(c *gin.Context) {
 	var data struct {
 		Action      server.PowerAction `json:"action"`
 		WaitSeconds int                `json:"wait_seconds"`
+		// How many seconds a server that is stopped using a signal gets to shut down
+		// before it is killed. Defaults to 10 and is limited to 10 minutes.
+		StopTimeout int `json:"stop_timeout"`
 	}
 
 	if err := c.BindJSON(&data); err != nil {
@@ -122,7 +125,7 @@ func postServerPower(c *gin.Context) {
 		if data.WaitSeconds < 0 || data.WaitSeconds > 300 {
 			data.WaitSeconds = 30
 		}
-		if err := s.HandlePowerAction(data.Action, data.WaitSeconds); err != nil {
+		if err := s.HandlePowerActionWithStopTimeout(data.Action, data.StopTimeout, data.WaitSeconds); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				s.Log().WithField("action", data.Action).WithField("error", err).Warn("could not process server power action")
 			} else if errors.Is(err, server.ErrIsRunning) {
