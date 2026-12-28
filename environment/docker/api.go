@@ -77,7 +77,21 @@ func (e *Environment) ContainerInspect(ctx context.Context) (container.InspectRe
 	if err != nil {
 		return container.InspectResponse{}, err
 	}
+	st, err := e.inspectRef(ctx, ref)
+	if ref == e.Id || !cerrdefs.IsNotFound(err) {
+		return st, err
+	}
 
+	// The container was removed since it was looked up. It may have been replaced, in
+	// which case the server must not be reported as having no container.
+	if ref, err = e.containerRef(ctx); err != nil {
+		return container.InspectResponse{}, err
+	}
+	return e.inspectRef(ctx, ref)
+}
+
+// inspectRef inspects the container with the given reference.
+func (e *Environment) inspectRef(ctx context.Context, ref string) (container.InspectResponse, error) {
 	// Support feature flagging of this functionality so that if something goes
 	// wrong for now it is easy enough for people to switch back to the older method
 	// of fetching stats.

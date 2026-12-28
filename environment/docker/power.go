@@ -28,7 +28,11 @@ func (e *Environment) OnBeforeStart(ctx context.Context) error {
 	// Always destroy and re-create the server container to ensure that synced data from the Panel is used.
 	// This removes the container regardless of its name, which can be different from the one the
 	// new container gets if the server was renamed.
-	if err := e.removeContainers(ctx, client.ContainerRemoveOptions{RemoveVolumes: true}); err != nil {
+	refs, err := e.containerRefs(ctx)
+	if err != nil {
+		return errors.WrapIf(err, "environment/docker: failed to look up container during pre-boot")
+	}
+	if err := e.removeContainers(ctx, refs, client.ContainerRemoveOptions{RemoveVolumes: true}); err != nil {
 		return errors.WrapIf(err, "environment/docker: failed to remove container during pre-boot")
 	}
 
@@ -352,8 +356,13 @@ func (e *Environment) Terminate(ctx context.Context, signal string) error {
 			}
 
 		case <-timeLimit:
-			// Timeout reached, send SIGKILL as a last resort.
-			if _, err := e.client.ContainerKill(ctx, c.ID, client.ContainerKillOptions{Signal: "SIGKILL"}); err != nil && !cerrdefs.IsNotFound(err) {
+			// Timeout reached, send SIGKILL as a last resort. The container may have been
+			// replaced while waiting, so this goes to the current one like the checks above.
+			ref, err := e.containerRef(ctx)
+			if err != nil {
+				return err
+			}
+			if _, err := e.client.ContainerKill(ctx, ref, client.ContainerKillOptions{Signal: "SIGKILL"}); err != nil && !cerrdefs.IsNotFound(err) {
 				return errors.WithStack(err)
 			}
 			e.log().WithFields(log.Fields{

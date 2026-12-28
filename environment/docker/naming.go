@@ -84,15 +84,25 @@ func (e *Environment) containerRef(ctx context.Context) (string, error) {
 			return c.ID, nil
 		}
 	}
+
+	// A version of Wings without the label may have started a container since the
+	// labeled one was created, for example after a downgrade.
+	res, err := e.client.ContainerInspect(ctx, e.Id, client.ContainerInspectOptions{})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return "", errors.Wrap(err, "environment/docker: failed to look up container")
+	}
+	if err == nil && res.Container.State != nil && res.Container.State.Running {
+		return res.Container.ID, nil
+	}
 	return containers[0].ID, nil
 }
 
-// removeContainers removes every container that belongs to this environment's
-// server, whatever its name is. Containers that do not exist are ignored.
-func (e *Environment) removeContainers(ctx context.Context, opts client.ContainerRemoveOptions) error {
+// containerRefs returns the references of every container that can belong to this
+// environment's server, whatever its name is. Not all of them have to exist.
+func (e *Environment) containerRefs(ctx context.Context) ([]string, error) {
 	containers, err := e.labeledContainers(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	refs := make([]string, 0, len(containers)+1)
@@ -100,8 +110,12 @@ func (e *Environment) removeContainers(ctx context.Context, opts client.Containe
 		refs = append(refs, c.ID)
 	}
 	// Also covers a container created before the label was introduced.
-	refs = append(refs, e.Id)
+	return append(refs, e.Id), nil
+}
 
+// removeContainers removes the given containers. Containers that do not exist are
+// ignored.
+func (e *Environment) removeContainers(ctx context.Context, refs []string, opts client.ContainerRemoveOptions) error {
 	var errs error
 	for _, ref := range refs {
 		if _, err := e.client.ContainerRemove(ctx, ref, opts); err != nil && !cerrdefs.IsNotFound(err) {

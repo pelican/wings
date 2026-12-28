@@ -14,6 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelican/wings/config"
+	"github.com/pelican/wings/environment"
+	"github.com/pelican/wings/events"
+	"github.com/pelican/wings/system"
 )
 
 const testUuid = "51e52c43-2817-4a30-8105-c2f97fff6271"
@@ -58,9 +61,13 @@ type fakeDocker struct {
 	// removeStatus holds the response status by container reference, any other
 	// container is not found.
 	removeStatus map[string]int
-	filters      string
-	all          string
-	removed      []string
+	// running holds whether a container is running by reference, any other container
+	// is not found when it is inspected.
+	running map[string]bool
+	onList  func()
+	filters string
+	all     string
+	removed []string
 }
 
 func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +82,19 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(f.containers)
+		if f.onList != nil {
+			f.onList()
+		}
+	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+		parts := strings.Split(r.URL.Path, "/")
+		ref := parts[len(parts)-2]
+		running, ok := f.running[ref]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"not found"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(container.InspectResponse{ID: ref, State: &container.State{Running: running}})
 	case r.Method == http.MethodDelete:
 		ref := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		f.removed = append(f.removed, ref)
@@ -124,6 +144,16 @@ func TestContainerRef(t *testing.T) {
 		require.Equal(t, "live", ref)
 	})
 
+	t.Run("prefers a running container without a label", func(t *testing.T) {
+		f := &fakeDocker{
+			containers: []container.Summary{{ID: "old", State: container.StateExited}},
+			running:    map[string]bool{testUuid: true},
+		}
+		ref, err := newFakeEnvironment(t, f).containerRef(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, testUuid, ref)
+	})
+
 	t.Run("falls back to the uuid", func(t *testing.T) {
 		ref, err := newFakeEnvironment(t, &fakeDocker{}).containerRef(context.Background())
 		require.NoError(t, err)
@@ -137,20 +167,59 @@ func TestContainerRef(t *testing.T) {
 	})
 }
 
+// TestContainerInspectReplaced checks that a container that is replaced between
+// looking it up and inspecting it is not reported as missing.
+func TestContainerInspectReplaced(t *testing.T) {
+	config.Set(&config.Configuration{AuthenticationToken: "test"})
+
+	f := &fakeDocker{
+		containers: []container.Summary{{ID: "old", State: container.StateRunning}},
+		running:    map[string]bool{"new": true},
+	}
+	f.onList = func() {
+		f.containers = []container.Summary{{ID: "new", State: container.StateRunning}}
+	}
+
+	running, err := newFakeEnvironment(t, f).IsRunning(context.Background())
+	require.NoError(t, err)
+	require.True(t, running)
+}
+
+// TestDestroyLookupFailure checks that a server keeps its state when its
+// containers cannot be looked up, since none of them are removed.
+func TestDestroyLookupFailure(t *testing.T) {
+	f := &fakeDocker{listStatus: http.StatusInternalServerError}
+	e := newFakeEnvironment(t, f)
+	e.st = system.NewAtomicString(environment.ProcessRunningState)
+	e.emitter = events.NewBus()
+
+	require.Error(t, e.Destroy())
+	require.Equal(t, environment.ProcessRunningState, e.State())
+	require.Empty(t, f.removed)
+}
+
+func removeAll(e *Environment) error {
+	refs, err := e.containerRefs(context.Background())
+	if err != nil {
+		return err
+	}
+	return e.removeContainers(context.Background(), refs, client.ContainerRemoveOptions{})
+}
+
 func TestRemoveContainers(t *testing.T) {
 	t.Run("removes labeled and uuid named containers", func(t *testing.T) {
 		f := &fakeDocker{
 			containers:   []container.Summary{{ID: "abc"}, {ID: "def"}},
 			removeStatus: map[string]int{"abc": 204, "def": 204, testUuid: 204},
 		}
-		err := newFakeEnvironment(t, f).removeContainers(context.Background(), client.ContainerRemoveOptions{})
+		err := removeAll(newFakeEnvironment(t, f))
 		require.NoError(t, err)
 		require.Equal(t, []string{"abc", "def", testUuid}, f.removed)
 	})
 
 	t.Run("ignores missing containers", func(t *testing.T) {
 		f := &fakeDocker{}
-		err := newFakeEnvironment(t, f).removeContainers(context.Background(), client.ContainerRemoveOptions{})
+		err := removeAll(newFakeEnvironment(t, f))
 		require.NoError(t, err)
 	})
 
@@ -159,7 +228,7 @@ func TestRemoveContainers(t *testing.T) {
 			containers:   []container.Summary{{ID: "abc"}},
 			removeStatus: map[string]int{"abc": http.StatusConflict},
 		}
-		err := newFakeEnvironment(t, f).removeContainers(context.Background(), client.ContainerRemoveOptions{})
+		err := removeAll(newFakeEnvironment(t, f))
 		require.Error(t, err)
 		require.Equal(t, []string{"abc", testUuid}, f.removed)
 	})

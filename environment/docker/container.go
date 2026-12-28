@@ -440,12 +440,20 @@ func (e *Environment) Create() error {
 	e.mu.RUnlock()
 
 	// Pass the networkings configuration or nil if none required
-	if _, err := e.client.ContainerCreate(ctx, client.ContainerCreateOptions{
+	opts := client.ContainerCreateOptions{
 		Config:           conf,
 		HostConfig:       hostConf,
 		NetworkingConfig: netConf,
 		Name:             name,
-	}); err != nil {
+	}
+	_, err = e.client.ContainerCreate(ctx, opts)
+	if name != e.Id && errdefs.IsConflict(err) {
+		// The short UUID in the name is not guaranteed to be unique, the full one is.
+		e.log().WithField("name", name).Warn("container name is already in use, using the server uuid instead")
+		opts.Name = e.Id
+		_, err = e.client.ContainerCreate(ctx, opts)
+	}
+	if err != nil {
 		return errors.Wrap(err, "environment/docker: failed to create container")
 	}
 
@@ -455,10 +463,17 @@ func (e *Environment) Create() error {
 // Destroy will remove the Docker container from the server. If the container
 // is currently running it will be forcibly stopped by Docker.
 func (e *Environment) Destroy() error {
+	// Look up the containers first. If that fails nothing is removed, so the state of a
+	// server that may still be running must not change.
+	refs, err := e.containerRefs(context.Background())
+	if err != nil {
+		return err
+	}
+
 	// We set it to stopping than offline to prevent crash detection from being triggered.
 	e.SetState(environment.ProcessStoppingState)
 
-	err := e.removeContainers(context.Background(), client.ContainerRemoveOptions{
+	err = e.removeContainers(context.Background(), refs, client.ContainerRemoveOptions{
 		RemoveVolumes: true,
 		RemoveLinks:   false,
 		Force:         true,
