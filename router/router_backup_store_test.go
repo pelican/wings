@@ -1,0 +1,171 @@
+package router
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/pelican/wings/remote"
+)
+
+type backupStoreTestClient struct {
+	backupTestRemoteClient
+	status chan remote.BackupRequest
+}
+
+func (c backupStoreTestClient) SetBackupStatus(_ context.Context, _ string, r remote.BackupRequest) error {
+	c.status <- r
+	return nil
+}
+
+func gzipped(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w := gzip.NewWriter(&b)
+	if _, err := w.Write([]byte("world")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func storeTestBackup(t *testing.T, client backupStoreTestClient, url, checksum string) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"download_url":%q,"checksum":%q}`, url, checksum)))
+	c.Params = gin.Params{{Key: "server", Value: keptTestServer}, {Key: "backup", Value: downloadTestBackup}}
+	c.Set("api_client", client)
+	postStoreBackup(c)
+	c.Writer.WriteHeaderNow()
+	return w
+}
+
+func waitForStatus(t *testing.T, client backupStoreTestClient) remote.BackupRequest {
+	t.Helper()
+	select {
+	case r := <-client.status:
+		return r
+	case <-time.After(10 * time.Second):
+		t.Fatal("the Panel was not told how it went")
+		return remote.BackupRequest{}
+	}
+}
+
+func TestPostStoreBackup(t *testing.T) {
+	dir := setBackupDirectory(t)
+	setBackupRestoreAllowlist(t, []string{"127.0.0.1"})
+	archive := gzipped(t)
+	h := sha1.Sum(archive)
+	sum := hex.EncodeToString(h[:])
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/download/backup" {
+			http.Error(w, "missing", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write(archive)
+	}))
+	defer other.Close()
+	client := backupStoreTestClient{status: make(chan remote.BackupRequest, 1)}
+	serverDir := filepath.Join(dir, keptTestServer)
+
+	for name, tt := range map[string][2]string{
+		"wrong checksum": {"/download/backup", "0000"},
+		"missing":        {"/gone", ""},
+	} {
+		if w := storeTestBackup(t, client, other.URL+tt[0], tt[1]); w.Code != http.StatusAccepted {
+			t.Fatalf("%s: expected 202, got %d: %s", name, w.Code, w.Body.String())
+		}
+		if waitForStatus(t, client).Successful {
+			t.Fatalf("%s: expected a failure to be reported", name)
+		}
+		if _, err := os.Stat(serverDir); !os.IsNotExist(err) {
+			t.Fatalf("%s: expected nothing to be left behind, got %v", name, err)
+		}
+	}
+
+	storeTestBackup(t, client, other.URL+"/download/backup", sum)
+	r := waitForStatus(t, client)
+	if !r.Successful || r.Checksum != sum || r.ChecksumType != "sha1" || r.Size != int64(len(archive)) {
+		t.Fatalf("unexpected report %+v", r)
+	}
+	stored, err := os.ReadFile(filepath.Join(serverDir, downloadTestBackup+".tar.gz"))
+	if err != nil || !bytes.Equal(stored, archive) {
+		t.Fatalf("the backup was not stored as it is: %v", err)
+	}
+
+	if w := storeTestBackup(t, client, other.URL+"/download/backup", sum); w.Code != http.StatusConflict {
+		t.Fatalf("expected a backup that is already here to be refused, got %d", w.Code)
+	}
+}
+
+// Deleting a backup that is still being downloaded ends the download.
+func TestDeleteBackupBeingStored(t *testing.T) {
+	dir := setBackupDirectory(t)
+	setBackupRestoreAllowlist(t, []string{"127.0.0.1"})
+	started := make(chan struct{})
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write([]byte{0x1f, 0x8b})
+		w.(http.Flusher).Flush()
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer other.Close()
+	client := backupStoreTestClient{status: make(chan remote.BackupRequest, 1)}
+
+	storeTestBackup(t, client, other.URL, "")
+	<-started
+	if w := storeTestBackup(t, client, other.URL, ""); w.Code != http.StatusConflict {
+		t.Fatalf("expected a second download to be refused, got %d", w.Code)
+	}
+	c, w := newKeptBackupDeleteContext(keptTestServer, downloadTestBackup)
+	deleteKeptBackup(c)
+	if c.Writer.Status() != http.StatusNoContent && c.Writer.Status() != http.StatusNotFound {
+		t.Fatalf("expected the download to be stopped, got %d: %s", c.Writer.Status(), w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, keptTestServer)); !os.IsNotExist(err) {
+		t.Fatalf("expected nothing to be left behind, got %v", err)
+	}
+	if len(client.status) != 0 {
+		t.Fatal("expected no report for a backup that was deleted")
+	}
+}
+
+// Another node that stops sending does not keep the download open forever.
+func TestStoreBackupIdleTimeout(t *testing.T) {
+	setBackupDirectory(t)
+	setBackupRestoreAllowlist(t, []string{"127.0.0.1"})
+	previous := backupStoreIdleTimeout
+	backupStoreIdleTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { backupStoreIdleTimeout = previous })
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write([]byte{0x1f, 0x8b})
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer other.Close()
+	client := backupStoreTestClient{status: make(chan remote.BackupRequest, 1)}
+
+	storeTestBackup(t, client, other.URL, "")
+	if waitForStatus(t, client).Successful {
+		t.Fatal("expected a failure to be reported")
+	}
+}

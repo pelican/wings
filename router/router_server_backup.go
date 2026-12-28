@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -289,8 +290,22 @@ func deleteKeptBackup(c *gin.Context) {
 	if !ok {
 		return
 	}
-	b, _, err := backup.LocateLocal(middleware.ExtractApiClient(c), backupUuid, serverUuid)
+	client := middleware.ExtractApiClient(c)
+	// It may still be on its way from another node, or only partly here because
+	// Wings stopped during the download.
+	pending := backup.NewLocal(client, backupUuid, serverUuid, "")
+	stopped := backupStores.stop(pending.Path())
+	if err := os.Remove(partialBackupPath(pending)); err == nil {
+		stopped = true
+		// Fails when there are other backups in it, which is fine.
+		_ = os.Remove(filepath.Dir(pending.Path()))
+	}
+	b, _, err := backup.LocateLocal(client, backupUuid, serverUuid)
 	if err != nil {
+		if stopped && errors.Is(err, os.ErrNotExist) {
+			c.Status(http.StatusNoContent)
+			return
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 				"error": "The requested backup was not found on this node.",

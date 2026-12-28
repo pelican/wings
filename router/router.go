@@ -136,7 +136,10 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
 	protected.GET("/api/servers", getAllServers)
 	protected.POST("/api/servers", postCreateServer)
 
-	// Deletes a backup kept after its server was deleted from this node.
+	// Keeps a copy of a backup that is stored on another node.
+	protected.POST("/api/backups/:server/:backup", postStoreBackup)
+	// Deletes a backup kept after its server was deleted from this node, or a copy
+	// of a backup of another node.
 	protected.DELETE("/api/backups/:server/:backup", deleteKeptBackup)
 	protected.DELETE("/api/transfers/:server", middleware.ServerExists(), deleteTransfer)
 	protected.POST("/api/deauthorize-user", postDeauthorizeUser)
