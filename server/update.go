@@ -37,6 +37,12 @@ func (s *Server) SyncWithEnvironment() {
 		e.SetStopConfiguration(s.ProcessConfiguration().Stop)
 	}
 
+	// The name is only used the next time the environment is created, so a server that
+	// is renamed while it is running is not affected until it is restarted.
+	if e, ok := s.Environment.(NameConfigurable); ok {
+		e.SetName(cfg.Meta.Name)
+	}
+
 	// If build limits are changed, environment variables also change. Plus, any modifications to
 	// the startup command also need to be properly propagated to this environment.
 	s.Environment.Config().SetEnvironmentVariables(s.GetEnvironmentVariables())

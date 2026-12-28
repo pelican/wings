@@ -26,10 +26,10 @@ import (
 // is running does not result in the server becoming un-bootable.
 func (e *Environment) OnBeforeStart(ctx context.Context) error {
 	// Always destroy and re-create the server container to ensure that synced data from the Panel is used.
-	if _, err := e.client.ContainerRemove(ctx, e.Id, client.ContainerRemoveOptions{RemoveVolumes: true}); err != nil {
-		if !cerrdefs.IsNotFound(err) {
-			return errors.WrapIf(err, "environment/docker: failed to remove container during pre-boot")
-		}
+	// This removes the container regardless of its name, which can be different from the one the
+	// new container gets if the server was renamed.
+	if err := e.removeContainers(ctx, client.ContainerRemoveOptions{RemoveVolumes: true}); err != nil {
+		return errors.WrapIf(err, "environment/docker: failed to remove container during pre-boot")
 	}
 
 	// The Create() function will check if the container exists in the first place, and if
@@ -120,7 +120,11 @@ func (e *Environment) Start(ctx context.Context) error {
 		return errors.WrapIf(err, "environment/docker: failed to attach to container")
 	}
 
-	if _, err := e.client.ContainerStart(actx, e.Id, client.ContainerStartOptions{}); err != nil {
+	ref, err := e.containerRef(actx)
+	if err != nil {
+		return err
+	}
+	if _, err := e.client.ContainerStart(actx, ref, client.ContainerStartOptions{}); err != nil {
 		return errors.WrapIf(err, "environment/docker: failed to start container")
 	}
 	e.applyCpuBurst(actx)
@@ -188,7 +192,11 @@ func (e *Environment) Stop(ctx context.Context) error {
 	// rather than forcefully terminating it.  Value is in seconds, but -1 is
 	// treated as indefinitely.
 	timeout := -1
-	if _, err := e.client.ContainerStop(ctx, e.Id, client.ContainerStopOptions{Timeout: &timeout}); err != nil {
+	ref, err := e.containerRef(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := e.client.ContainerStop(ctx, ref, client.ContainerStopOptions{Timeout: &timeout}); err != nil {
 		// If the container does not exist just mark the process as stopped and return without
 		// an error.
 		if cerrdefs.IsNotFound(err) {
@@ -246,7 +254,14 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 	// Block the return of this function until the container as been marked as no
 	// longer running. If this wait does not end by the time seconds have passed,
 	// attempt to terminate the container, or return an error.
-	wait := e.client.ContainerWait(tctx, e.Id, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	ref, err := e.containerRef(tctx)
+	if err != nil {
+		if terminate {
+			return doTermination("lookup")
+		}
+		return err
+	}
+	wait := e.client.ContainerWait(tctx, ref, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
 	ok, errChan := wait.Result, wait.Error
 	select {
 	case <-ctx.Done():
@@ -303,7 +318,7 @@ func (e *Environment) Terminate(ctx context.Context, signal string) error {
 	e.SetState(environment.ProcessStoppingState)
 
 	// Send the initial signal to the container.
-	if _, err := e.client.ContainerKill(ctx, e.Id, client.ContainerKillOptions{Signal: signal}); err != nil && !cerrdefs.IsNotFound(err) {
+	if _, err := e.client.ContainerKill(ctx, c.ID, client.ContainerKillOptions{Signal: signal}); err != nil && !cerrdefs.IsNotFound(err) {
 		return errors.WithStack(err)
 	}
 
@@ -338,7 +353,7 @@ func (e *Environment) Terminate(ctx context.Context, signal string) error {
 
 		case <-timeLimit:
 			// Timeout reached, send SIGKILL as a last resort.
-			if _, err := e.client.ContainerKill(ctx, e.Id, client.ContainerKillOptions{Signal: "SIGKILL"}); err != nil && !cerrdefs.IsNotFound(err) {
+			if _, err := e.client.ContainerKill(ctx, c.ID, client.ContainerKillOptions{Signal: "SIGKILL"}); err != nil && !cerrdefs.IsNotFound(err) {
 				return errors.WithStack(err)
 			}
 			e.log().WithFields(log.Fields{

@@ -80,7 +80,11 @@ func (e *Environment) Attach(ctx context.Context) error {
 	}
 
 	// Set the stream again with the container.
-	st, err := e.client.ContainerAttach(ctx, e.Id, opts)
+	ref, err := e.containerRef(ctx)
+	if err != nil {
+		return err
+	}
+	st, err := e.client.ContainerAttach(ctx, ref, opts)
 	if err != nil {
 		return errors.WrapIf(err, "environment/docker: error while attaching to container")
 	}
@@ -264,7 +268,7 @@ func (e *Environment) InSituUpdate() error {
 	// for removing memory limits, a container must be re-created.
 	//
 	// @see https://github.com/moby/moby/issues/41946
-	if _, err := e.client.ContainerUpdate(ctx, e.Id, client.ContainerUpdateOptions{
+	if _, err := e.client.ContainerUpdate(ctx, c.ID, client.ContainerUpdateOptions{
 		Resources: new(e.Configuration.Limits().AsContainerResources()),
 	}); err != nil {
 		return errors.Wrap(err, "environment/docker: could not update container")
@@ -320,13 +324,14 @@ func (e *Environment) Create() error {
 
 	// Merge user-provided labels with system labels
 	confLabels := e.Configuration.Labels()
-	labels := make(map[string]string, 2+len(confLabels))
+	labels := make(map[string]string, 3+len(confLabels))
 
 	for key := range confLabels {
 		labels[key] = confLabels[key]
 	}
 	labels["Service"] = "Pelican"
 	labels["ContainerType"] = "server_process"
+	labels[ServerUuidLabel] = e.Id
 
 	conf := &container.Config{
 		Hostname:     e.Id,
@@ -430,12 +435,16 @@ func (e *Environment) Create() error {
 		}
 		netConf = nc
 	}
+	e.mu.RLock()
+	name := containerName(cfg.Docker.ContainerNaming, e.meta.Name, e.Id)
+	e.mu.RUnlock()
+
 	// Pass the networkings configuration or nil if none required
 	if _, err := e.client.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config:           conf,
 		HostConfig:       hostConf,
 		NetworkingConfig: netConf,
-		Name:             e.Id,
+		Name:             name,
 	}); err != nil {
 		return errors.Wrap(err, "environment/docker: failed to create container")
 	}
@@ -449,7 +458,7 @@ func (e *Environment) Destroy() error {
 	// We set it to stopping than offline to prevent crash detection from being triggered.
 	e.SetState(environment.ProcessStoppingState)
 
-	_, err := e.client.ContainerRemove(context.Background(), e.Id, client.ContainerRemoveOptions{
+	err := e.removeContainers(context.Background(), client.ContainerRemoveOptions{
 		RemoveVolumes: true,
 		RemoveLinks:   false,
 		Force:         true,
@@ -457,14 +466,10 @@ func (e *Environment) Destroy() error {
 
 	e.SetState(environment.ProcessOfflineState)
 
-	// Don't trigger a destroy failure if we try to delete a container that does not
-	// exist on the system. We're just a step ahead of ourselves in that case.
+	// Containers that do not exist on the system are ignored by removeContainers, so
+	// that does not trigger a destroy failure.
 	//
 	// @see https://github.com/pterodactyl/panel/issues/2001
-	if err != nil && errdefs.IsNotFound(err) {
-		return nil
-	}
-
 	return err
 }
 
@@ -552,7 +557,11 @@ func containsStopCommand(c, stop string) bool {
 // is running or not, it will simply try to read the last X bytes of the file
 // and return them.
 func (e *Environment) Readlog(lines int) ([]string, error) {
-	r, err := e.client.ContainerLogs(context.Background(), e.Id, client.ContainerLogsOptions{
+	ref, err := e.containerRef(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	r, err := e.client.ContainerLogs(context.Background(), ref, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Tail:       strconv.Itoa(lines),

@@ -47,13 +47,14 @@ func (i *hookInstaller) Run(s *Server, script *remote.InstallationScript) error 
 }
 
 // hookEnvironment implements only the methods InitServer and
-// SyncWithEnvironment call, plus ImageAndStopConfigurable. Calls to any other
-// method of the embedded nil environment.ProcessEnvironment panic.
+// SyncWithEnvironment call, plus ImageAndStopConfigurable and NameConfigurable.
+// Calls to any other method of the embedded nil environment.ProcessEnvironment panic.
 type hookEnvironment struct {
 	environment.ProcessEnvironment
 	cfg   *environment.Configuration
 	bus   *events.Bus
 	image string
+	name  string
 	stop  remote.ProcessStopConfiguration
 }
 
@@ -62,6 +63,7 @@ func (e *hookEnvironment) Events() *events.Bus                { return e.bus }
 func (e *hookEnvironment) SetLogCallback(func([]byte))        {}
 func (e *hookEnvironment) InSituUpdate() error                { return nil }
 func (e *hookEnvironment) SetImage(i string)                  { e.image = i }
+func (e *hookEnvironment) SetName(n string)                   { e.name = n }
 func (e *hookEnvironment) SetState(string)                    {}
 func (e *hookEnvironment) SetStopConfiguration(c remote.ProcessStopConfiguration) {
 	e.stop = c
@@ -242,6 +244,34 @@ func TestSyncWithEnvironmentConfiguresImageAndStop(t *testing.T) {
 	}
 	if env.stop.Type != remote.ProcessStopCommand || env.stop.Value != "stop" {
 		t.Fatalf("environment stop configuration = %+v, expected the server's", env.stop)
+	}
+}
+
+// TestSyncWithEnvironmentConfiguresName checks that SyncWithEnvironment passes
+// the current name of the server to an environment implementing NameConfigurable.
+func TestSyncWithEnvironmentConfiguresName(t *testing.T) {
+	setHookConfig(t)
+
+	env := &hookEnvironment{bus: events.NewBus()}
+	factory := func(_ *Server, cfg *environment.Configuration) (environment.ProcessEnvironment, error) {
+		env.cfg = cfg
+		return env, nil
+	}
+	m := NewEmptyManager(nil, WithEnvironmentFactory(factory))
+	s, err := m.InitServer("2d9b0c7e-0000-4000-8000-000000000003", remote.ServerConfigurationResponse{
+		Settings:             hookServerSettings("2d9b0c7e-0000-4000-8000-000000000003"),
+		ProcessConfiguration: &remote.ProcessConfiguration{},
+	})
+	if err != nil {
+		t.Fatalf("InitServer() returned unexpected error: %v", err)
+	}
+	defer s.CtxCancel()
+
+	s.cfg.Meta.Name = "Renamed"
+	s.SyncWithEnvironment()
+
+	if env.name != "Renamed" {
+		t.Fatalf("environment name = %q, expected %q", env.name, "Renamed")
 	}
 }
 

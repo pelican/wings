@@ -17,6 +17,7 @@ type EnvironmentFactory func(s *Server, cfg *environment.Configuration) (environ
 func DockerEnvironmentFactory(s *Server, cfg *environment.Configuration) (environment.ProcessEnvironment, error) {
 	meta := docker.Metadata{
 		Image: s.Config().Container.Image,
+		Name:  s.Config().Meta.Name,
 	}
 	return docker.New(s.ID(), &meta, cfg)
 }
@@ -29,6 +30,12 @@ type ImageAndStopConfigurable interface {
 	SetStopConfiguration(remote.ProcessStopConfiguration)
 }
 
+// NameConfigurable is implemented by environments that need to be told about the
+// name of the server whenever the server configuration is synced with the Panel.
+type NameConfigurable interface {
+	SetName(string)
+}
+
 // Attachable is implemented by environments that need to be attached to a
 // process stream before commands can be sent to it.
 type Attachable interface {
@@ -39,5 +46,6 @@ type Attachable interface {
 // type assertions on them would otherwise silently stop matching.
 var (
 	_ ImageAndStopConfigurable = (*docker.Environment)(nil)
+	_ NameConfigurable         = (*docker.Environment)(nil)
 	_ Attachable               = (*docker.Environment)(nil)
 )

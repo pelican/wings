@@ -20,7 +20,9 @@ import (
 
 type Metadata struct {
 	Image string
-	Stop  remote.ProcessStopConfiguration
+	// Name is the display name of the server.
+	Name string
+	Stop remote.ProcessStopConfiguration
 }
 
 // Ensure that the Docker environment is always implementing all the methods
@@ -30,8 +32,9 @@ var _ environment.ProcessEnvironment = (*Environment)(nil)
 type Environment struct {
 	mu sync.RWMutex
 
-	// The public identifier for this environment. In this case it is the Docker container
-	// name that will be used for all instances created under it.
+	// The public identifier for this environment, which is the server UUID. This is not
+	// necessarily the name of the container, use containerRef to reference it in calls to
+	// the Docker API.
 	Id string
 
 	// The environment configuration.
@@ -70,8 +73,8 @@ type Environment struct {
 }
 
 // New creates a new base Docker environment. The ID passed through will be the
-// ID that is used to reference the container from here on out. This should be
-// unique per-server (we use the UUID by default). The container does not need
+// ID that is used to look up the container from here on out. This should be
+// unique per-server (we use the UUID). The container does not need
 // to exist at this point.
 func New(id string, m *Metadata, c *environment.Configuration) (*Environment, error) {
 	cli, err := environment.Docker()
@@ -121,11 +124,7 @@ func (e *Environment) Events() *events.Bus {
 	return e.emitter
 }
 
-// Exists determines if the container exists in this environment. The ID passed
-// through should be the server UUID since containers are created utilizing the
-// server UUID as the name and docker will work fine when using the container
-// name as the lookup parameter in addition to the longer ID auto-assigned when
-// the container is created.
+// Exists determines if the container exists in this environment.
 func (e *Environment) Exists() (bool, error) {
 	_, err := e.ContainerInspect(context.Background())
 	if err != nil {
@@ -196,6 +195,15 @@ func (e *Environment) SetImage(i string) {
 	defer e.mu.Unlock()
 
 	e.meta.Image = i
+}
+
+// SetName sets the display name of the server, which the container is named after
+// the next time it is created if that is enabled in the configuration.
+func (e *Environment) SetName(n string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.meta.Name = n
 }
 
 func (e *Environment) State() string {

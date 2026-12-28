@@ -73,16 +73,21 @@ func configure(c *client.Client) {
 func (e *Environment) ContainerInspect(ctx context.Context) (container.InspectResponse, error) {
 	configure(e.client)
 
+	ref, err := e.containerRef(ctx)
+	if err != nil {
+		return container.InspectResponse{}, err
+	}
+
 	// Support feature flagging of this functionality so that if something goes
 	// wrong for now it is easy enough for people to switch back to the older method
 	// of fetching stats.
 	if !fastEnabled {
-		res, err := e.client.ContainerInspect(ctx, e.Id, client.ContainerInspectOptions{})
+		res, err := e.client.ContainerInspect(ctx, ref, client.ContainerInspectOptions{})
 		return res.Container, err
 	}
 
 	var st container.InspectResponse
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+cli.host+"/containers/"+e.Id+"/json", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+cli.host+"/containers/"+ref+"/json", nil)
 	if err != nil {
 		return st, errors.WithStack(err)
 	}

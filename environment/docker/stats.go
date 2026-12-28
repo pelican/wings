@@ -42,7 +42,11 @@ func (e *Environment) pollResources(ctx context.Context) error {
 	e.log().Info("starting resource polling for container")
 	defer e.log().Debug("stopped resource polling for container")
 
-	stats, err := e.client.ContainerStats(ctx, e.Id, client.ContainerStatsOptions{Stream: true})
+	ref, err := e.containerRef(ctx)
+	if err != nil {
+		return err
+	}
+	stats, err := e.client.ContainerStats(ctx, ref, client.ContainerStatsOptions{Stream: true})
 	if err != nil {
 		return err
 	}

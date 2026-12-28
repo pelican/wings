@@ -68,6 +68,14 @@ func (c DockerNetworkConfiguration) DnsAddrs() []netip.Addr {
 	return out
 }
 
+const (
+	// ContainerNamingUuid names server containers after the UUID of the server.
+	ContainerNamingUuid = "uuid"
+	// ContainerNamingName names server containers after the name of the server,
+	// followed by the first part of its UUID.
+	ContainerNamingName = "name"
+)
+
 // DockerConfiguration defines the docker configuration used by the daemon when
 // interacting with containers and networks on the system.
 type DockerConfiguration struct {
@@ -77,6 +85,16 @@ type DockerConfiguration struct {
 
 	// Domainname is the Docker domainname for all containers.
 	Domainname string `default:"" json:"domainname" yaml:"domainname"`
+
+	// ContainerNaming controls how server containers are named. By default this is
+	// "uuid", which uses the UUID of the server. Setting it to "name" uses the name of
+	// the server followed by its short UUID, making containers easier to recognize in
+	// other Docker tools. A change to this setting, or to the name of a server, applies
+	// the next time that server is started.
+	//
+	// Versions of Wings without this setting cannot find containers that are named after
+	// their server, so stop all servers before downgrading.
+	ContainerNaming string `default:"uuid" json:"container_naming" yaml:"container_naming"`
 
 	// Registries .
 	Registries map[string]RegistryConfiguration `json:"registries" yaml:"registries"`
