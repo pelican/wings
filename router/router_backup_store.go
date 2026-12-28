@@ -24,13 +24,14 @@ import (
 // download of a backup is given up.
 var backupStoreIdleTimeout = 2 * time.Minute
 
-// backupStores holds the backups that are being downloaded from another node, by
-// their final path.
+// backupStores holds the backups that are being downloaded from another node, or
+// deleted, by their final path.
 var backupStores = &backupStoreTracker{running: make(map[string]*backupStore)}
 
 type backupStore struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel  context.CancelFunc
+	done    chan struct{}
+	stopped bool
 }
 
 type backupStoreTracker struct {
@@ -39,36 +40,46 @@ type backupStoreTracker struct {
 }
 
 // start registers a download and returns a function that ends it, or false if
-// one to the same path is already running.
-func (t *backupStoreTracker) start(path string, cancel context.CancelFunc) (func(), bool) {
+// the path is in use. That function reports whether the download was stopped.
+func (t *backupStoreTracker) start(path string, cancel context.CancelFunc) (func() bool, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if _, ok := t.running[path]; ok {
 		return nil, false
 	}
-	s := &backupStore{cancel: cancel, done: make(chan struct{})}
-	t.running[path] = s
-	return func() {
-		cancel()
-		t.mu.Lock()
-		delete(t.running, path)
-		t.mu.Unlock()
-		close(s.done)
-	}, true
+	return t.add(path, cancel), true
 }
 
-// stop cancels the download to path and waits until it has cleaned up. It
-// reports whether there was one.
-func (t *backupStoreTracker) stop(path string) bool {
-	t.mu.Lock()
-	s, ok := t.running[path]
-	t.mu.Unlock()
-	if !ok {
-		return false
+func (t *backupStoreTracker) add(path string, cancel context.CancelFunc) func() bool {
+	s := &backupStore{cancel: cancel, done: make(chan struct{})}
+	t.running[path] = s
+	return func() bool {
+		cancel()
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		delete(t.running, path)
+		close(s.done)
+		return s.stopped
 	}
-	s.cancel()
-	<-s.done
-	return true
+}
+
+// stop cancels the download to path, waits until it has cleaned up and keeps new
+// ones from starting until release is called. It reports whether there was one.
+func (t *backupStoreTracker) stop(path string) (release func() bool, stopped bool) {
+	for {
+		t.mu.Lock()
+		s, ok := t.running[path]
+		if !ok {
+			release = t.add(path, func() {})
+			t.mu.Unlock()
+			return release, stopped
+		}
+		s.stopped = true
+		t.mu.Unlock()
+		s.cancel()
+		<-s.done
+		stopped = true
+	}
 }
 
 // postStoreBackup downloads a backup from another node and keeps it as a local
@@ -101,20 +112,22 @@ func postStoreBackup(c *gin.Context) {
 	}
 
 	b := backup.NewLocal(client, backupUuid, serverUuid, "")
-	if _, err := os.Stat(b.Path()); err == nil {
-		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "This backup already exists on this node."})
-		return
-	} else if !errors.Is(err, os.ErrNotExist) {
-		middleware.CaptureAndAbort(c, err)
-		return
-	}
-
 	// The download goes on after this request has been answered.
 	ctx, cancel := context.WithCancel(context.Background())
 	finish, ok := backupStores.start(b.Path(), cancel)
 	if !ok {
 		cancel()
 		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "This backup is already being downloaded."})
+		return
+	}
+	// Not before it is registered, or a download that just finished is replaced.
+	if _, err := os.Stat(b.Path()); err == nil {
+		finish()
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "This backup already exists on this node."})
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		finish()
+		middleware.CaptureAndAbort(c, err)
 		return
 	}
 
@@ -124,9 +137,7 @@ func postStoreBackup(c *gin.Context) {
 	go func() {
 		logger.Info("downloading backup from another node")
 		ad, err := storeBackup(ctx, &httpClient, data.DownloadUrl, data.Checksum, b)
-		canceled := ctx.Err() != nil
-		finish()
-		if canceled {
+		if finish() {
 			// Only deleting the backup cancels it, and then the Panel is not waiting for it.
 			logger.Info("canceled the download of a backup from another node")
 			return
@@ -152,6 +163,10 @@ func storeBackup(ctx context.Context, client *http.Client, url, checksum string,
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// Also covers the request itself: a redirect can stall after its headers.
+	idle := time.AfterFunc(backupStoreIdleTimeout, cancel)
+	defer idle.Stop()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -170,9 +185,6 @@ func storeBackup(ctx context.Context, client *http.Client, url, checksum string,
 	}
 
 	dir := filepath.Dir(b.Path())
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, errors.WrapIf(err, "failed to create backup directory")
-	}
 	// The same name every time, so a file left by a node that stopped halfway is
 	// overwritten by the next try and removed with the backup.
 	partial := partialBackupPath(b)
@@ -183,13 +195,11 @@ func storeBackup(ctx context.Context, client *http.Client, url, checksum string,
 			_ = os.Remove(dir)
 		}
 	}()
-	f, err := os.OpenFile(partial, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := createPartialBackup(partial)
 	if err != nil {
-		return nil, err
+		return nil, errors.WrapIf(err, "failed to create backup file")
 	}
 
-	idle := time.AfterFunc(backupStoreIdleTimeout, cancel)
-	defer idle.Stop()
 	hasher := sha1.New()
 	size, err := io.Copy(io.MultiWriter(f, hasher), readerFunc(func(p []byte) (int, error) {
 		n, err := archive.Read(p)
@@ -218,6 +228,21 @@ func storeBackup(ctx context.Context, client *http.Client, url, checksum string,
 
 func partialBackupPath(b *backup.LocalBackup) string {
 	return b.Path() + ".part"
+}
+
+// createPartialBackup opens the file and creates its directory. Deleting the last
+// other backup of the server removes that directory, possibly right in between.
+func createPartialBackup(path string) (f *os.File, err error) {
+	for range 5 {
+		if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if !errors.Is(err, os.ErrNotExist) {
+			return f, err
+		}
+	}
+	return nil, err
 }
 
 type readerFunc func(p []byte) (int, error)

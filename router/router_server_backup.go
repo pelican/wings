@@ -294,8 +294,12 @@ func deleteKeptBackup(c *gin.Context) {
 	// It may still be on its way from another node, or only partly here because
 	// Wings stopped during the download.
 	pending := backup.NewLocal(client, backupUuid, serverUuid, "")
-	stopped := backupStores.stop(pending.Path())
-	if err := os.Remove(partialBackupPath(pending)); err == nil {
+	release, stopped := backupStores.stop(pending.Path())
+	defer release()
+	if err := os.Remove(partialBackupPath(pending)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		middleware.CaptureAndAbort(c, err)
+		return
+	} else if err == nil {
 		stopped = true
 		// Fails when there are other backups in it, which is fine.
 		_ = os.Remove(filepath.Dir(pending.Path()))

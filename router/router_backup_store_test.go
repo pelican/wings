@@ -137,7 +137,7 @@ func TestDeleteBackupBeingStored(t *testing.T) {
 	}
 	c, w := newKeptBackupDeleteContext(keptTestServer, downloadTestBackup)
 	deleteKeptBackup(c)
-	if c.Writer.Status() != http.StatusNoContent && c.Writer.Status() != http.StatusNotFound {
+	if c.Writer.Status() != http.StatusNoContent {
 		t.Fatalf("expected the download to be stopped, got %d: %s", c.Writer.Status(), w.Body.String())
 	}
 	if _, err := os.Stat(filepath.Join(dir, keptTestServer)); !os.IsNotExist(err) {
@@ -167,5 +167,58 @@ func TestStoreBackupIdleTimeout(t *testing.T) {
 	storeTestBackup(t, client, other.URL, "")
 	if waitForStatus(t, client).Successful {
 		t.Fatal("expected a failure to be reported")
+	}
+}
+
+// The time limit also holds for a redirect that stalls after its headers.
+func TestStoreBackupStalledRedirect(t *testing.T) {
+	setBackupDirectory(t)
+	setBackupRestoreAllowlist(t, []string{"127.0.0.1"})
+	previous := backupStoreIdleTimeout
+	backupStoreIdleTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { backupStoreIdleTimeout = previous })
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/elsewhere")
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusFound)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer other.Close()
+	client := backupStoreTestClient{status: make(chan remote.BackupRequest, 1)}
+
+	storeTestBackup(t, client, other.URL, "")
+	if waitForStatus(t, client).Successful {
+		t.Fatal("expected a failure to be reported")
+	}
+}
+
+// While a backup is being deleted, it can't be downloaded again.
+func TestBackupStoreTracker(t *testing.T) {
+	tracker := &backupStoreTracker{running: make(map[string]*backupStore)}
+	ctx, cancel := context.WithCancel(context.Background())
+	finish, ok := tracker.start("a", cancel)
+	if !ok {
+		t.Fatal("expected the download to start")
+	}
+	told := make(chan bool, 1)
+	go func() {
+		<-ctx.Done()
+		told <- finish()
+	}()
+	release, stopped := tracker.stop("a")
+	if !stopped || !<-told {
+		t.Fatal("expected the download to be stopped and to know about it")
+	}
+	if _, ok := tracker.start("a", func() {}); ok {
+		t.Fatal("expected no new download during the deletion")
+	}
+	release()
+	finish, ok = tracker.start("a", func() {})
+	if !ok {
+		t.Fatal("expected a new download after the deletion")
+	}
+	if finish() {
+		t.Fatal("expected a download that nobody stopped")
 	}
 }
