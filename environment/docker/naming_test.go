@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -64,10 +65,12 @@ type fakeDocker struct {
 	// running holds whether a container is running by reference, any other container
 	// is not found when it is inspected.
 	running map[string]bool
-	onList  func()
-	filters string
-	all     string
-	removed []string
+	// createdAt is the creation time returned when inspecting a container.
+	createdAt string
+	onList    func()
+	filters   string
+	all       string
+	removed   []string
 }
 
 func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -94,7 +97,7 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"message":"not found"}`))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(container.InspectResponse{ID: ref, State: &container.State{Running: running}})
+		_ = json.NewEncoder(w).Encode(container.InspectResponse{ID: ref, Created: f.createdAt, State: &container.State{Running: running}})
 	case r.Method == http.MethodDelete:
 		ref := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		f.removed = append(f.removed, ref)
@@ -152,6 +155,26 @@ func TestContainerRef(t *testing.T) {
 		ref, err := newFakeEnvironment(t, f).containerRef(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, testUuid, ref)
+	})
+
+	t.Run("uses the container created last when none are running", func(t *testing.T) {
+		for createdAt, expected := range map[string]string{
+			"2026-12-28T12:00:01.5Z": testUuid,
+			"2026-12-28T11:59:59.5Z": "labeled",
+			"":                       "labeled",
+		} {
+			f := &fakeDocker{
+				containers: []container.Summary{
+					{ID: "older", State: container.StateExited, Created: time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC).Unix()},
+					{ID: "labeled", State: container.StateExited, Created: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC).Unix()},
+				},
+				running:   map[string]bool{testUuid: false},
+				createdAt: createdAt,
+			}
+			ref, err := newFakeEnvironment(t, f).containerRef(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, expected, ref, createdAt)
+		}
 	})
 
 	t.Run("falls back to the uuid", func(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"strings"
+	"time"
 
 	"emperror.dev/errors"
 	cerrdefs "github.com/containerd/errdefs"
@@ -79,9 +80,13 @@ func (e *Environment) containerRef(ctx context.Context) (string, error) {
 	}
 	// There should only ever be one, but never pick a stopped container over one
 	// that is running.
+	latest := containers[0]
 	for _, c := range containers {
 		if c.State == container.StateRunning {
 			return c.ID, nil
+		}
+		if c.Created > latest.Created {
+			latest = c
 		}
 	}
 
@@ -91,10 +96,18 @@ func (e *Environment) containerRef(ctx context.Context) (string, error) {
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return "", errors.Wrap(err, "environment/docker: failed to look up container")
 	}
-	if err == nil && res.Container.State != nil && res.Container.State.Running {
-		return res.Container.ID, nil
+	if err == nil {
+		if res.Container.State != nil && res.Container.State.Running {
+			return res.Container.ID, nil
+		}
+		// Neither is running, so use the one created last. This keeps referring to the
+		// same container after it stops, which its exit state and logs are read from.
+		created, err := time.Parse(time.RFC3339Nano, res.Container.Created)
+		if err == nil && created.Unix() > latest.Created {
+			return res.Container.ID, nil
+		}
 	}
-	return containers[0].ID, nil
+	return latest.ID, nil
 }
 
 // containerRefs returns the references of every container that can belong to this
