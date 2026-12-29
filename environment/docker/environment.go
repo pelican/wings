@@ -56,7 +56,8 @@ type Environment struct {
 	// used when containers cannot be listed, see containerRef. Guarded by mu.
 	containerID string
 
-	// createMu prevents concurrent Create calls from each creating a container.
+	// createMu prevents concurrent Create calls from each creating a container, and Destroy
+	// from missing one that is being created.
 	createMu sync.Mutex
 
 	emitter *events.Bus

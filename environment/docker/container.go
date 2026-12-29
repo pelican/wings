@@ -282,11 +282,6 @@ func (e *Environment) InSituUpdate() error {
 // currently available for it. If the container already exists it will be
 // returned.
 func (e *Environment) Create() error {
-	// Two containers with different names do not conflict in Docker, so the check for an
-	// existing container and creating one must not overlap with another call.
-	e.createMu.Lock()
-	defer e.createMu.Unlock()
-
 	ctx := context.Background()
 
 	// If the container already exists don't hit the user with an error, just return
@@ -301,6 +296,18 @@ func (e *Environment) Create() error {
 	// Try to pull the requested image before creating the container.
 	if err := e.ensureImageExists(e.meta.Image); err != nil {
 		return errors.WithStackIf(err)
+	}
+
+	// Two containers with different names do not conflict in Docker, so checking for an
+	// existing container and creating one must not overlap with another call, or with
+	// Destroy. Pulling the image can take minutes, so that happens before this.
+	e.createMu.Lock()
+	defer e.createMu.Unlock()
+
+	if _, err := e.ContainerInspect(ctx); err == nil {
+		return nil
+	} else if !errdefs.IsNotFound(err) {
+		return errors.WrapIf(err, "environment/docker: failed to inspect container")
 	}
 
 	cfg := config.Get()
@@ -470,6 +477,10 @@ func (e *Environment) Create() error {
 // Destroy will remove the Docker container from the server. If the container
 // is currently running it will be forcibly stopped by Docker.
 func (e *Environment) Destroy() error {
+	// A container that is being created would not be found, and be left behind.
+	e.createMu.Lock()
+	defer e.createMu.Unlock()
+
 	// Look up the containers first. If that fails nothing is removed, so the state of a
 	// server that may still be running must not change.
 	refs, err := e.containerRefs(context.Background())

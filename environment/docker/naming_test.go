@@ -78,9 +78,17 @@ type fakeDocker struct {
 	stats     []string
 	stopped   []string
 	mu        sync.Mutex
+	// creating receives a value when a container is about to be created, which then
+	// waits for create to be closed.
+	creating chan struct{}
+	create   chan struct{}
 }
 
 func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if f.create != nil && strings.HasSuffix(r.URL.Path, "/containers/create") {
+		f.creating <- struct{}{}
+		<-f.create
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
@@ -275,6 +283,39 @@ func TestListFailureSupervision(t *testing.T) {
 	require.NoError(t, e.Stop(context.Background()))
 	require.Len(t, f.stopped, 1)
 	require.Contains(t, f.stopped[0], "/containers/known/stop")
+}
+
+// TestDestroyWhileCreating checks that a container that is being created when the
+// environment is destroyed is not left behind.
+func TestDestroyWhileCreating(t *testing.T) {
+	cfg := &config.Configuration{AuthenticationToken: "test"}
+	cfg.Docker.ContainerNaming = config.ContainerNamingName
+	config.Set(cfg)
+
+	f := &fakeDocker{
+		running:      map[string]bool{},
+		removeStatus: map[string]int{"created": http.StatusNoContent},
+		creating:     make(chan struct{}, 1),
+		create:       make(chan struct{}),
+	}
+	e := newFakeEnvironment(t, f)
+	e.meta = &Metadata{Image: "~test", Name: "Survival"}
+	e.st = system.NewAtomicString(environment.ProcessOfflineState)
+	e.emitter = events.NewBus()
+	var settings environment.Settings
+	require.NoError(t, json.Unmarshal([]byte(`{"Allocations":{"default":{"ip":"127.0.0.1","port":0}}}`), &settings))
+	e.Configuration = environment.NewConfiguration(settings, nil)
+
+	var wg sync.WaitGroup
+	wg.Go(func() { assert.NoError(t, e.Create()) })
+	<-f.creating
+	wg.Go(func() { assert.NoError(t, e.Destroy()) })
+	// Give Destroy the time to look up the containers if it does not wait.
+	time.Sleep(100 * time.Millisecond)
+	close(f.create)
+	wg.Wait()
+
+	require.Contains(t, f.removed, "created")
 }
 
 // TestCreateConcurrently checks that overlapping calls create one container.
