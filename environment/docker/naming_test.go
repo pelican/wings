@@ -44,8 +44,8 @@ func TestContainerName(t *testing.T) {
 		{"empty name", config.ContainerNamingName, "", testUuid},
 		{"no valid characters", config.ContainerNamingName, "Сервер", testUuid},
 		{"only separators", config.ContainerNamingName, "-_.", testUuid},
-		{"long name", config.ContainerNamingName, strings.Repeat("a", 255), strings.Repeat("a", 54) + "-51e52c43"},
-		{"long name cut at separator", config.ContainerNamingName, strings.Repeat("a", 53) + " bcd", strings.Repeat("a", 53) + "-51e52c43"},
+		{"long name", config.ContainerNamingName, strings.Repeat("a", 255), strings.Repeat("a", 27) + "-51e52c43"},
+		{"long name cut at separator", config.ContainerNamingName, strings.Repeat("a", 26) + " bcd", strings.Repeat("a", 26) + "-51e52c43"},
 	}
 
 	for _, tt := range tests {
@@ -53,7 +53,7 @@ func TestContainerName(t *testing.T) {
 			name := containerName(tt.naming, tt.server, testUuid)
 			require.Equal(t, tt.expected, name)
 			require.Regexp(t, valid, name)
-			require.LessOrEqual(t, len(name), maxContainerNameLength)
+			require.LessOrEqual(t, len(name), len(testUuid))
 		})
 	}
 }

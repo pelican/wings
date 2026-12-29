@@ -20,9 +20,10 @@ import (
 // change without Wings losing track of them.
 const ServerUuidLabel = "pelican.server.uuid"
 
-// maxContainerNameLength keeps container names within the length of a DNS label,
-// since Docker also resolves containers by name on user-defined networks.
-const maxContainerNameLength = 63
+// maxContainerNameLength is the length of a UUID, so that naming a container after
+// its server never makes its name longer than it is by default, however long the
+// name of the server is.
+const maxContainerNameLength = 36
 
 var invalidContainerNameChars = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)
 
