@@ -81,7 +81,7 @@ jobs:
 
   test-macos:
     name: Test macOS
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
