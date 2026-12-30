@@ -39,7 +39,7 @@ func startWebsocketTestServer(t *testing.T) string {
 func startWebsocketTestServerFor(t *testing.T) (string, *server.Server) {
 	t.Helper()
 	manager, s := newWebsocketTestManager(t)
-	srv := httptest.NewServer(Configure(manager, nil))
+	srv := httptest.NewServer(Configure(manager, nil, nil))
 	t.Cleanup(srv.Close)
 	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/servers/" + websocketTestServerUuid + "/ws", s
 }

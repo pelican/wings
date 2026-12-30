@@ -135,6 +135,19 @@ type ApiConfiguration struct {
 	PanelAllowlist []string `json:"-" yaml:"panel_allowlist"`
 }
 
+// PortForwardingConfiguration defines how Wings opens ports on the router of a home
+// network. It only does so for the ports that the Panel asks for.
+type PortForwardingConfiguration struct {
+	// Disabled refuses every request of the Panel to open ports on the router.
+	Disabled bool `default:"false" json:"-" yaml:"disabled"`
+
+	// NetworkFile is the path of a file with the address of the router and the address
+	// of this machine on the same network, separated by a space. Wings finds both by
+	// itself if the file does not exist, but can't when it runs in a container. The
+	// file is read every time, so it can be replaced when an address changes.
+	NetworkFile string `default:"/etc/pelican/network" json:"-" yaml:"network_file"`
+}
+
 // RemoteQueryConfiguration defines the configuration settings for remote requests
 // from Wings to the Panel.
 type RemoteQueryConfiguration struct {
@@ -406,6 +419,8 @@ type Configuration struct {
 	Api    ApiConfiguration    `json:"api" yaml:"api"`
 	System SystemConfiguration `json:"system" yaml:"system"`
 	Docker DockerConfiguration `json:"docker" yaml:"docker"`
+
+	PortForwarding PortForwardingConfiguration `json:"-" yaml:"port_forwarding"`
 
 	// Defines internal throttling configurations for server processes to prevent
 	// someone from running an endless loop that spams data to logs.
@@ -895,6 +910,12 @@ func EnableLogRotation() error {
 // GetStatesPath returns the location of the JSON file that tracks server states.
 func (sc *SystemConfiguration) GetStatesPath() string {
 	return path.Join(sc.RootDirectory, "/states.json")
+}
+
+// GetPortForwardsPath returns the location of the JSON file that has the ports to
+// keep open on the router.
+func (sc *SystemConfiguration) GetPortForwardsPath() string {
+	return path.Join(sc.RootDirectory, "/port-forwards.json")
 }
 
 // ConfigureTimezone sets the timezone data for the configuration if it is

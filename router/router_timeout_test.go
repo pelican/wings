@@ -52,7 +52,7 @@ func startTimeoutTestServerWithClosed(t *testing.T) (string, *atomic.Int64) {
 
 	manager := server.NewEmptyManager(backupTestRemoteClient{credentials: make(chan [2]string, 1)})
 	srv := httptest.NewUnstartedServer(nil)
-	srv.Config = NewServer("", Configure(manager, nil), nil)
+	srv.Config = NewServer("", Configure(manager, nil, nil), nil)
 	var closed atomic.Int64
 	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
 		if st == http.StateClosed {

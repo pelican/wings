@@ -27,8 +27,10 @@ require (
 	github.com/goccy/go-json v0.12.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
+	github.com/huin/goupnp v1.3.1
 	github.com/iancoleman/strcase v0.3.0
 	github.com/icza/dyno v0.0.0-20260912175837-51f8ab52fd15
+	github.com/jackpal/go-nat-pmp v1.1.1
 	github.com/juju/ratelimit v1.0.2
 	github.com/klauspost/pgzip v1.3.0
 	github.com/magiconair/properties v1.18.13

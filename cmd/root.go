@@ -37,6 +37,7 @@ import (
 	"github.com/pelican/wings/internal/cron"
 	"github.com/pelican/wings/internal/database"
 	"github.com/pelican/wings/internal/network"
+	"github.com/pelican/wings/internal/portforward"
 	"github.com/pelican/wings/loggers/cli"
 	"github.com/pelican/wings/remote"
 	"github.com/pelican/wings/router"
@@ -330,6 +331,9 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		s.Start()
 	}
 
+	forwards := portforward.New()
+	go forwards.Run(cmd.Context())
+
 	httpConnections, sftpConnections := connectionLimits()
 	log.WithFields(log.Fields{"http": httpConnections, "sftp": sftpConnections}).Info("limiting the number of open connections, raise the open file limit for Wings to allow more")
 
@@ -391,7 +395,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 
 	// Create a new HTTP server instance to handle inbound requests from the Panel
 	// and external clients.
-	s := router.NewServer(api.Host+":"+strconv.Itoa(api.Port), router.Configure(manager, pclient), config.DefaultTLSConfig)
+	s := router.NewServer(api.Host+":"+strconv.Itoa(api.Port), router.Configure(manager, pclient, forwards), config.DefaultTLSConfig)
 	listener, err := net.Listen("tcp", s.Addr)
 	if err != nil {
 		log.WithField("error", err).Fatal("failed to configure HTTP server")

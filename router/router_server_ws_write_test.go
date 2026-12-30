@@ -87,7 +87,7 @@ func startBlockingWebsocketServer(t *testing.T) (string, *blockingListener, *syn
 	base, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	listener := &blockingListener{Listener: base, accepted: make(chan *blockingConn, 4)}
-	srv := httptest.NewUnstartedServer(Configure(manager, nil))
+	srv := httptest.NewUnstartedServer(Configure(manager, nil, nil))
 	require.NoError(t, srv.Listener.Close())
 	srv.Listener = listener
 	srv.Start()

@@ -1,0 +1,307 @@
+// Package portforward opens ports on the router of a home network, for the ports
+// that the Panel asks for. Routers call this UPnP or NAT-PMP, and many have it turned
+// off. It says nothing about whether a port can be reached from outside.
+package portforward
+
+import (
+	"context"
+	"encoding/json"
+	"net/netip"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"emperror.dev/errors"
+	"github.com/apex/log"
+
+	"github.com/pelican/wings/config"
+)
+
+const (
+	// Interval is how often the ports are renewed. A router that restarted has
+	// forgotten them.
+	Interval = 10 * time.Minute
+
+	// updateTime is how long everything may take together.
+	updateTime = 45 * time.Second
+)
+
+// ErrDisabled is returned if the owner of this machine does not allow it.
+var ErrDisabled = errors.Sentinel("portforward: disabled in the configuration")
+
+// Port is a port and its protocol, either tcp or udp.
+type Port struct {
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
+}
+
+// Valid returns whether the port exists.
+func (p Port) Valid() bool {
+	return p.Port > 0 && p.Port < 65536 && (p.Protocol == "tcp" || p.Protocol == "udp")
+}
+
+// State is what became of a port.
+type State string
+
+const (
+	// StateOpen is a port that the router forwards to this machine.
+	StateOpen State = "open"
+	// StateConflict is a port that the router forwards to another device.
+	StateConflict State = "conflict"
+	// StateRefused is a port that the router does not want to open.
+	StateRefused State = "refused"
+	// StateFailed is a port that could not be opened for another reason.
+	StateFailed State = "failed"
+)
+
+// Result is what became of one port.
+type Result struct {
+	Port
+	State State `json:"state"`
+}
+
+// Status is what the router said the last time it was asked.
+type Status struct {
+	// Available is whether the router answers at all.
+	Available bool `json:"available"`
+	// Protocol is how the router is talked to, "upnp" or "nat-pmp".
+	Protocol string `json:"protocol,omitempty"`
+	// ExternalIP is the address the router has on its other side. If it is not the
+	// one that the internet sees, there is another router behind it, for example the
+	// one of an internet provider that shares an address between homes.
+	ExternalIP string   `json:"external_ip,omitempty"`
+	Ports      []Result `json:"ports"`
+}
+
+// saved is what is kept on the disk.
+type saved struct {
+	// Ports are the ones to keep open.
+	Ports []Port `json:"ports"`
+	// Opened are the ones that Wings opened, which it has to close again.
+	Opened []Port `json:"opened"`
+}
+
+// Manager keeps ports open on the router.
+type Manager struct {
+	path string
+	find func(ctx context.Context) (Router, error)
+
+	// mu is held while the router is asked, so that only one thing happens at a time.
+	mu    sync.Mutex
+	saved saved
+	// answered is whether the router answered the last time, so that a change is only
+	// logged once.
+	answered bool
+
+	// lastMu guards last, which can be read while the router is asked.
+	lastMu sync.Mutex
+	last   Status
+}
+
+// New returns a manager that keeps the ports it is given in a file.
+func New() *Manager {
+	return &Manager{
+		path: config.Get().System.GetPortForwardsPath(),
+		find: func(ctx context.Context) (Router, error) {
+			network, err := findNetwork()
+			if err != nil {
+				log.WithField("error", err).Debug("portforward: could not find the router")
+				return nil, errors.WithStack(ErrNoRouter)
+			}
+			return findRouter(ctx, network, mappingName(config.Get().Uuid))
+		},
+	}
+}
+
+// mappingName is shown in the router. Two machines can be behind the same one.
+func mappingName(uuid string) string {
+	id, _, _ := strings.Cut(uuid, "-")
+	return strings.TrimSpace("Wings " + id)
+}
+
+// Run renews the ports until the context is canceled.
+func (m *Manager) Run(ctx context.Context) {
+	if err := m.load(); err != nil {
+		log.WithField("error", err).Error("failed to read the ports to open on the router")
+	}
+	ticker := time.NewTicker(Interval)
+	defer ticker.Stop()
+	for {
+		m.renew(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *Manager) load() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, err := os.ReadFile(m.path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.WithStackIf(json.Unmarshal(b, &m.saved))
+}
+
+// renew does nothing if there is nothing to open or close, so that the router of
+// somebody who does not use this is never asked.
+func (m *Manager) renew(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.saved.Ports) == 0 && len(m.saved.Opened) == 0 {
+		return
+	}
+	if config.Get().PortForwarding.Disabled {
+		return
+	}
+	m.update(ctx)
+}
+
+// Set replaces the ports to keep open, and returns what became of each one. Ports
+// that are no longer in the list are closed.
+func (m *Manager) Set(ctx context.Context, ports []Port) (Status, error) {
+	if config.Get().PortForwarding.Disabled {
+		return Status{}, errors.WithStack(ErrDisabled)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.saved.Ports = unique(ports)
+	// Before the router is asked, or a restart in between would forget a port.
+	if err := m.save(); err != nil {
+		return Status{}, err
+	}
+	// The Panel may give up waiting, but half of the ports would be of no use.
+	return m.update(context.WithoutCancel(ctx)), nil
+}
+
+// Last returns what became of the ports the last time, without asking the router.
+func (m *Manager) Last() Status {
+	m.lastMu.Lock()
+	defer m.lastMu.Unlock()
+	status := m.last
+	status.Ports = append([]Result{}, status.Ports...)
+	return status
+}
+
+func (m *Manager) update(ctx context.Context) Status {
+	status := m.ask(ctx)
+	m.lastMu.Lock()
+	defer m.lastMu.Unlock()
+	m.last = status
+	return status
+}
+
+// ask opens and closes ports until the router matches the list. It has to be
+// called with the lock held.
+func (m *Manager) ask(ctx context.Context) Status {
+	ctx, cancel := context.WithTimeout(ctx, updateTime)
+	defer cancel()
+
+	status := Status{Ports: make([]Result, 0, len(m.saved.Ports))}
+	router, err := m.find(ctx)
+	if err != nil {
+		if m.answered {
+			log.WithField("error", err).Warn("the router no longer answers, so its ports can't be renewed")
+		}
+		m.answered = false
+		for _, port := range m.saved.Ports {
+			status.Ports = append(status.Ports, Result{port, StateFailed})
+		}
+		return status
+	}
+	m.answered = true
+	status.Available, status.Protocol = true, router.Protocol()
+	if ip := router.ExternalIP(ctx); ip != (netip.Addr{}) {
+		status.ExternalIP = ip.String()
+	}
+
+	opened := []Port{}
+	for _, port := range m.saved.Opened {
+		if slices.Contains(m.saved.Ports, port) {
+			opened = append(opened, port)
+			continue
+		}
+		if err := router.Close(ctx, port); err != nil {
+			// It is tried again the next time.
+			opened = append(opened, port)
+			log.WithFields(log.Fields{"port": port, "error": err}).Warn("failed to close a port on the router")
+			continue
+		}
+		log.WithField("port", port).Info("closed a port on the router")
+	}
+
+	for _, port := range m.saved.Ports {
+		ours, err := router.Open(ctx, port)
+		known := slices.Contains(opened, port)
+		switch {
+		case err == nil && ours && !known:
+			opened = append(opened, port)
+			log.WithField("port", port).Info("opened a port on the router")
+		case known && (errors.Is(err, ErrConflict) || (err == nil && !ours)):
+			// Somebody else has it now, so it is not ours to close.
+			opened = slices.DeleteFunc(opened, func(p Port) bool { return p == port })
+		}
+		status.Ports = append(status.Ports, Result{port, stateOf(err)})
+		if err != nil {
+			log.WithFields(log.Fields{"port": port, "error": err}).Debug("failed to open a port on the router")
+		}
+	}
+
+	if !slices.Equal(opened, m.saved.Opened) {
+		m.saved.Opened = opened
+		if err := m.save(); err != nil {
+			log.WithField("error", err).Error("failed to remember the ports that are open on the router")
+		}
+	}
+	return status
+}
+
+func stateOf(err error) State {
+	switch {
+	case err == nil:
+		return StateOpen
+	case errors.Is(err, ErrConflict):
+		return StateConflict
+	case errors.Is(err, ErrRefused):
+		return StateRefused
+	}
+	return StateFailed
+}
+
+// save replaces the file at once, so that it is never half written.
+func (m *Manager) save() error {
+	b, err := json.Marshal(m.saved)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	temporary := m.path + ".tmp"
+	if err := os.WriteFile(temporary, b, 0o600); err != nil {
+		return errors.Wrap(err, "portforward: failed to save the ports")
+	}
+	return errors.Wrap(os.Rename(temporary, m.path), "portforward: failed to save the ports")
+}
+
+func unique(ports []Port) []Port {
+	result := make([]Port, 0, len(ports))
+	for _, port := range ports {
+		if !slices.Contains(result, port) {
+			result = append(result, port)
+		}
+	}
+	return result
+}
+
+// String returns the port like "25565/tcp".
+func (p Port) String() string {
+	return strconv.Itoa(p.Port) + "/" + p.Protocol
+}
