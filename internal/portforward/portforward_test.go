@@ -103,9 +103,6 @@ func TestPortsAreOpenedAgainAfterRestarts(t *testing.T) {
 	// Both the router and Wings start again.
 	router.open = nil
 	m = &Manager{path: m.path, find: find}
-	if err := m.load(); err != nil {
-		t.Fatal(err)
-	}
 	m.renew(t.Context())
 	if !slices.Equal(router.open, []Port{java}) {
 		t.Fatalf("got %v open", router.open)
@@ -175,9 +172,6 @@ func TestPortIsRememberedBeforeItIsOpened(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = &Manager{path: m.path, find: find}
-	if err := m.load(); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := m.Set(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +208,36 @@ func TestListIsKeptIfTheNewOneCannotBeSaved(t *testing.T) {
 	m.path = path
 	m.renew(t.Context())
 	if !slices.Equal(router.open, []Port{java}) {
+		t.Fatalf("got %v open", router.open)
+	}
+}
+
+func TestUnreadableFileIsNotReplaced(t *testing.T) {
+	router := &fakeRouter{}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	if err := os.WriteFile(m.path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Set(t.Context(), []Port{java}); err == nil || !strings.Contains(err.Error(), m.path) {
+		t.Fatalf("got %v", err)
+	}
+	if b, _ := os.ReadFile(m.path); string(b) != "{" || len(router.open) != 0 {
+		t.Fatalf("the file has %q, and %v is open", b, router.open)
+	}
+}
+
+func TestPortWithARefusedRenewalIsClosedLater(t *testing.T) {
+	router := &fakeRouter{errs: map[Port]error{}}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	if _, err := m.Set(t.Context(), []Port{java}); err != nil {
+		t.Fatal(err)
+	}
+	router.errs[java] = ErrRefused
+	m.renew(t.Context())
+	if _, err := m.Set(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(router.open) != 0 {
 		t.Fatalf("got %v open", router.open)
 	}
 }

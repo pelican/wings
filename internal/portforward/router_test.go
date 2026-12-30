@@ -26,7 +26,9 @@ type upnpServer struct {
 	ports     map[string]mapping
 	permanent bool
 	// broken makes the router fail to say who has a port.
-	broken  bool
+	broken bool
+	// silent makes it drop that question instead.
+	silent  bool
 	control string
 }
 
@@ -56,6 +58,9 @@ func (s *upnpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GetExternalIPAddress":
 		result = "<NewExternalIPAddress>203.0.113.5</NewExternalIPAddress>"
 	case "GetSpecificPortMappingEntry":
+		if s.silent {
+			panic(http.ErrAbortHandler)
+		}
 		if s.broken {
 			fail(upnpActionFailed)
 			return
@@ -230,6 +235,24 @@ func TestNATPMPKeepsAPortThatCouldNotBeClosed(t *testing.T) {
 	}
 	if took := time.Since(start); took > 1500*time.Millisecond {
 		t.Errorf("took %s", took)
+	}
+}
+
+func TestUPnPPortFromAnOldAddressIsClosed(t *testing.T) {
+	s := &upnpServer{control: "/control", ports: map[string]mapping{
+		"25565/TCP": {"192.168.1.19", "Wings 1234", "0", "25565", "1"},
+	}}
+	r := &upnpRouter{wan: connect(t, s), machine: "192.168.1.20", name: "Wings 1234"}
+	if err := r.Close(t.Context(), java); err != nil || len(s.ports) != 0 {
+		t.Errorf("got %v, with %v left", err, s.ports)
+	}
+}
+
+func TestUPnPPortIsNotReplacedWithoutAnAnswer(t *testing.T) {
+	s := &upnpServer{control: "/control", ports: map[string]mapping{}, silent: true}
+	r := &upnpRouter{wan: connect(t, s), machine: "192.168.1.20", name: "Wings 1234"}
+	if _, err := r.Open(t.Context(), java); err == nil || len(s.ports) != 0 {
+		t.Errorf("got %v, with %v open", err, s.ports)
 	}
 }
 

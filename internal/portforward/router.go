@@ -256,6 +256,11 @@ func (r *upnpRouter) ExternalIP(ctx context.Context) netip.Addr {
 func (r *upnpRouter) Open(ctx context.Context, port Port) (bool, error) {
 	protocol := strings.ToUpper(port.Protocol)
 	internal, client, enabled, name, _, err := r.wan.GetSpecificPortMappingEntryCtx(ctx, "", uint16(port.Port), protocol)
+	if err != nil && upnpCode(err) == 0 {
+		// Without an answer, opening it could replace what somebody set up by hand.
+		// Routers that do answer use different codes for a port that is free.
+		return false, errors.WithStack(err)
+	}
 	if err == nil && client != "" && name != r.name {
 		// Something else opened it for this machine, which only helps if it leads to
 		// the same port.
@@ -295,7 +300,8 @@ func (r *upnpRouter) Close(ctx context.Context, port Port) error {
 		// It could belong to another device by now.
 		return errors.WithStack(err)
 	}
-	if err != nil || (client != "" && (name != r.name || client != r.machine)) {
+	// The name is enough: this machine may have had another address back then.
+	if err != nil || (client != "" && name != r.name) {
 		return nil
 	}
 	if err := r.wan.DeletePortMappingCtx(ctx, "", uint16(port.Port), protocol); err != nil && upnpCode(err) != upnpNoSuchEntry {

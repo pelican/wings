@@ -90,8 +90,9 @@ type Manager struct {
 	find func(ctx context.Context) (Router, error)
 
 	// mu is held while the router is asked, so that only one thing happens at a time.
-	mu    sync.Mutex
-	saved saved
+	mu     sync.Mutex
+	saved  saved
+	loaded bool
 	// answered is whether the router answered the last time, so that a change is only
 	// logged once.
 	answered bool
@@ -124,9 +125,6 @@ func mappingName(uuid string) string {
 
 // Run renews the ports until the context is canceled.
 func (m *Manager) Run(ctx context.Context) {
-	if err := m.load(); err != nil {
-		log.WithField("error", err).Error("failed to read the ports to open on the router")
-	}
 	ticker := time.NewTicker(Interval)
 	defer ticker.Stop()
 	for {
@@ -139,17 +137,26 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 }
 
+// load reads the ports from before a restart, once. It has to be called with the
+// lock held, and nothing may be saved until it worked: the file is the only place
+// that knows which ports are still open.
 func (m *Manager) load() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	b, err := os.ReadFile(m.path)
-	if os.IsNotExist(err) {
+	if m.loaded {
 		return nil
 	}
-	if err != nil {
-		return errors.WithStack(err)
+	b, err := os.ReadFile(m.path)
+	if err != nil && !os.IsNotExist(err) {
+		return errors.Wrap(err, "portforward: failed to read the ports")
 	}
-	return errors.WithStackIf(json.Unmarshal(b, &m.saved))
+	if err == nil {
+		var data saved
+		if err := json.Unmarshal(b, &data); err != nil {
+			return errors.Wrapf(err, "portforward: failed to read the ports in %s", m.path)
+		}
+		m.saved = data
+	}
+	m.loaded = true
+	return nil
 }
 
 // renew does nothing if there is nothing to open or close, so that the router of
@@ -157,6 +164,10 @@ func (m *Manager) load() error {
 func (m *Manager) renew(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.load(); err != nil {
+		log.WithField("error", err).Error("failed to read the ports to open on the router")
+		return
+	}
 	if len(m.saved.Ports) == 0 && len(m.saved.Opened) == 0 {
 		return
 	}
@@ -174,6 +185,9 @@ func (m *Manager) Set(ctx context.Context, ports []Port) (Status, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.load(); err != nil {
+		return Status{}, err
+	}
 
 	previous := m.saved.Ports
 	m.saved.Ports = unique(ports)
@@ -261,6 +275,8 @@ func (m *Manager) ask(ctx context.Context) Status {
 			if !slices.Contains(before, port) {
 				log.WithField("port", port).Info("opened a port on the router")
 			}
+		case errors.Is(err, ErrRefused) && slices.Contains(before, port):
+			// Only the renewal was refused, so it can still be open.
 		case err == nil, errors.Is(err, ErrConflict), errors.Is(err, ErrRefused):
 			// It is not ours to close. After any other error it could be open.
 			opened = slices.DeleteFunc(opened, func(p Port) bool { return p == port })
