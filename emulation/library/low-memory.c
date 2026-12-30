@@ -15,14 +15,14 @@
 
 #define FIRST 0x10000000UL
 #define LAST 0x7fff0000UL
-#define STEP 0x100000UL
+#define STEP 0x10000UL
 
 static uintptr_t next = FIRST;
 
 void *mmap(void *address, size_t length, int protection, int flags, int file, off_t offset)
 {
     if ((flags & MAP_32BIT) && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && length > 0) {
-        size_t size = (length + 0xffff) & ~(size_t) 0xffff;
+        size_t size = (length + STEP - 1) & ~(STEP - 1);
         uintptr_t start = __atomic_load_n(&next, __ATOMIC_RELAXED);
         uintptr_t wish = start;
         int wrapped = 0;
@@ -61,7 +61,7 @@ void *mmap(void *address, size_t length, int protection, int flags, int file, of
             wish += STEP;
         }
 
-        /* Nothing is free below 2 GB, which Linux on Intel answers the same way */
+        /* Nothing large enough is free below 2 GB, which Linux on Intel answers the same way */
         errno = ENOMEM;
 
         return MAP_FAILED;
