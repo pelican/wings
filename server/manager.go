@@ -325,7 +325,7 @@ func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationRespons
 		Mounts:      s.Mounts(),
 		Allocations: s.cfg.Allocations,
 		Limits:      s.cfg.Build,
-		Labels:      s.cfg.Labels,
+		Labels:      s.cfg.ContainerLabels(),
 	}
 
 	envCfg := environment.NewConfiguration(settings, s.GetEnvironmentVariables())

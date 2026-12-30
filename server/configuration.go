@@ -2,10 +2,15 @@ package server
 
 import (
 	"encoding/json"
+	"maps"
 	"sync"
 
 	"github.com/pelican/wings/environment"
 )
+
+// ServerNameLabel is the container label holding the name of the server, so that
+// containers can be told apart in other Docker tools.
+const ServerNameLabel = "pelican.server.name"
 
 type EggConfiguration struct {
 	// The internal UUID of the Egg on the Panel.
@@ -106,6 +111,18 @@ func (c *Configuration) snapshot() Configuration {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return Configuration{configurationData: c.configurationData}
+}
+
+// ContainerLabels returns the labels set for the server on the Panel, along with
+// the label holding its name.
+func (c *Configuration) ContainerLabels() map[string]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	labels := make(map[string]string, len(c.Labels)+1)
+	maps.Copy(labels, c.Labels)
+	labels[ServerNameLabel] = c.Meta.Name
+	return labels
 }
 
 // DiskSpace returns the amount of disk space available to a server in bytes.

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"maps"
 	"testing"
 
 	"github.com/pelican/wings/config"
@@ -243,6 +244,42 @@ func TestSyncWithEnvironmentConfiguresImageAndStop(t *testing.T) {
 	if env.stop.Type != remote.ProcessStopCommand || env.stop.Value != "stop" {
 		t.Fatalf("environment stop configuration = %+v, expected the server's", env.stop)
 	}
+}
+
+// TestServerNameLabel checks that the name of the server is passed to the
+// environment as a label next to the labels set on the Panel, and that a rename is
+// picked up on the next sync.
+func TestServerNameLabel(t *testing.T) {
+	setHookConfig(t)
+
+	const uuid = "2d9b0c7e-0000-4000-8000-000000000003"
+	env := &hookEnvironment{bus: events.NewBus()}
+	factory := func(_ *Server, cfg *environment.Configuration) (environment.ProcessEnvironment, error) {
+		env.cfg = cfg
+		return env, nil
+	}
+	s, err := NewEmptyManager(nil, WithEnvironmentFactory(factory)).InitServer(uuid, remote.ServerConfigurationResponse{
+		Settings: json.RawMessage(`{"uuid":"` + uuid + `","meta":{"name":"My Server"},"labels":{"custom":"value"},` +
+			`"allocations":{"default":{"ip":"0.0.0.0","port":25565}}}`),
+		ProcessConfiguration: &remote.ProcessConfiguration{},
+	})
+	if err != nil {
+		t.Fatalf("InitServer() returned unexpected error: %v", err)
+	}
+	defer s.CtxCancel()
+
+	check := func(name string) {
+		t.Helper()
+		expected := map[string]string{"custom": "value", ServerNameLabel: name}
+		if labels := env.cfg.Labels(); !maps.Equal(labels, expected) {
+			t.Fatalf("environment labels = %v, expected %v", labels, expected)
+		}
+	}
+	check("My Server")
+
+	s.cfg.Meta.Name = "Renamed ★"
+	s.SyncWithEnvironment()
+	check("Renamed ★")
 }
 
 func TestWithRestoreTLSConfig(t *testing.T) {
