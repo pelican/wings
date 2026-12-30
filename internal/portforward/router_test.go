@@ -136,9 +136,9 @@ func TestUPnPRouter(t *testing.T) {
 		25570: {false, ErrConflict},
 		25571: {false, ErrConflict},
 	} {
-		ours, err := r.Open(ctx, Port{port, "tcp"})
-		if ours != want.ours || !errors.Is(err, want.err) {
-			t.Errorf("%d: got %v, %v", port, ours, err)
+		granted, err := r.Open(ctx, Port{port, "tcp"})
+		if granted > 0 != want.ours || !errors.Is(err, want.err) {
+			t.Errorf("%d: got %v, %v", port, granted, err)
 		}
 	}
 	if got := s.ports["25565/TCP"]; got != (mapping{"192.168.1.20", "Wings 1234", "3600", "25565", "1"}) {
@@ -149,8 +149,8 @@ func TestUPnPRouter(t *testing.T) {
 	}
 
 	// Renewing one works too, and closing leaves the ports of others alone.
-	if ours, err := r.Open(ctx, java); !ours || err != nil {
-		t.Errorf("got %v, %v", ours, err)
+	if granted, err := r.Open(ctx, java); granted == 0 || err != nil {
+		t.Errorf("got %v, %v", granted, err)
 	}
 	for _, port := range []int{25565, 25566, 25567, 25568, 25569} {
 		if err := r.Close(ctx, Port{port, "tcp"}); err != nil {
@@ -165,8 +165,8 @@ func TestUPnPRouter(t *testing.T) {
 func TestUPnPRouterWithPermanentPorts(t *testing.T) {
 	s := &upnpServer{control: "/control", ports: map[string]mapping{}, permanent: true}
 	r := &upnpRouter{wan: connect(t, s), machine: "192.168.1.20", name: "Wings 1234"}
-	if ours, err := r.Open(t.Context(), java); !ours || err != nil {
-		t.Fatalf("got %v, %v", ours, err)
+	if granted, err := r.Open(t.Context(), java); granted == 0 || err != nil {
+		t.Fatalf("got %v, %v", granted, err)
 	}
 	if got := s.ports["25565/TCP"].lease; got != "0" {
 		t.Fatalf("got a lease of %s", got)
@@ -186,8 +186,8 @@ func TestUPnPPortIsKeptIfItsOwnerIsUnknown(t *testing.T) {
 	}
 }
 
-// pmpServer answers NAT-PMP requests on this machine. It gives every port away as
-// another one, and does not answer when a port is closed.
+// pmpServer answers NAT-PMP requests on this machine. It opens ports for 5 minutes,
+// has another port for java, and does not answer when a port is closed.
 func pmpServer(t *testing.T) {
 	t.Helper()
 	conn, err := net.ListenPacket("udp4", "127.0.0.1:5351")
@@ -208,14 +208,17 @@ func pmpServer(t *testing.T) {
 			answer := make([]byte, 16)
 			answer[1] = 128 + request[1]
 			copy(answer[8:10], request[4:6])
-			binary.BigEndian.PutUint16(answer[10:12], 40000)
-			copy(answer[12:16], request[8:12])
+			copy(answer[10:12], request[4:6])
+			if binary.BigEndian.Uint16(request[4:6]) == uint16(java.Port) {
+				binary.BigEndian.PutUint16(answer[10:12], 40000)
+			}
+			binary.BigEndian.PutUint32(answer[12:16], 300)
 			_, _ = conn.WriteTo(answer, from)
 		}
 	}()
 }
 
-func TestNATPMPKeepsAPortThatCouldNotBeClosed(t *testing.T) {
+func TestNATPMPRouter(t *testing.T) {
 	pmpServer(t)
 	r := &pmpRouter{address: net.IPv4(127, 0, 0, 1)}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -224,10 +227,17 @@ func TestNATPMPKeepsAPortThatCouldNotBeClosed(t *testing.T) {
 	if _, err := r.Open(ctx, website); !errors.Is(err, ErrRefused) {
 		t.Errorf("got %v for a port below 1024", err)
 	}
-
+	if granted, err := r.Open(ctx, valheim); err != nil || granted != 5*time.Minute {
+		t.Errorf("got %s, %v", granted, err)
+	}
+	// The other port may belong to something else, so it is not closed.
 	start := time.Now()
-	if ours, err := r.Open(ctx, java); ours || err == nil || errors.Is(err, ErrConflict) || errors.Is(err, ErrRefused) {
-		t.Errorf("got %v, %v", ours, err)
+	if _, err := r.Open(ctx, java); !errors.Is(err, ErrConflict) || time.Since(start) > 500*time.Millisecond {
+		t.Errorf("got %v after %s", err, time.Since(start))
+	}
+
+	if err := r.Close(ctx, valheim); err == nil {
+		t.Error("closing worked without an answer")
 	}
 	// The time of the context is up now, so nothing else is asked.
 	if _, err := r.Open(ctx, valheim); err == nil {

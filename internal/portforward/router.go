@@ -60,9 +60,9 @@ type Router interface {
 	// ExternalIP returns the address the router has on its other side. It is not
 	// valid if the router has none, or does not tell.
 	ExternalIP(ctx context.Context) netip.Addr
-	// Open forwards a port to this machine, or renews that. It returns false if the
-	// port was already forwarded to this machine by somebody else.
-	Open(ctx context.Context, port Port) (bool, error)
+	// Open forwards a port to this machine, or renews that. It returns how long the
+	// port stays open, or zero if somebody else already forwarded it to this machine.
+	Open(ctx context.Context, port Port) (time.Duration, error)
 	// Close removes a port that was opened by Open.
 	Close(ctx context.Context, port Port) error
 }
@@ -253,21 +253,21 @@ func (r *upnpRouter) ExternalIP(ctx context.Context) netip.Addr {
 	return usable(ip)
 }
 
-func (r *upnpRouter) Open(ctx context.Context, port Port) (bool, error) {
+func (r *upnpRouter) Open(ctx context.Context, port Port) (time.Duration, error) {
 	protocol := strings.ToUpper(port.Protocol)
 	internal, client, enabled, name, _, err := r.wan.GetSpecificPortMappingEntryCtx(ctx, "", uint16(port.Port), protocol)
 	if err != nil && upnpCode(err) == 0 {
 		// Without an answer, opening it could replace what somebody set up by hand.
 		// Routers that do answer use different codes for a port that is free.
-		return false, errors.WithStack(err)
+		return 0, errors.WithStack(err)
 	}
 	if err == nil && client != "" && name != r.name {
 		// Something else opened it for this machine, which only helps if it leads to
 		// the same port.
 		if client == r.machine && enabled && internal == uint16(port.Port) {
-			return false, nil
+			return 0, nil
 		}
-		return false, errors.WithStack(ErrConflict)
+		return 0, errors.WithStack(ErrConflict)
 	}
 	if err == nil && client != "" && client != r.machine {
 		// This machine had another address before. Not every router lets it change
@@ -286,11 +286,14 @@ func (r *upnpRouter) Open(ctx context.Context, port Port) (bool, error) {
 	}
 	switch upnpCode(err) {
 	case upnpConflict:
-		return false, errors.WithStack(ErrConflict)
+		return 0, errors.WithStack(ErrConflict)
 	case upnpNotAuthorized, upnpActionFailed:
-		return false, errors.WithStack(ErrRefused)
+		return 0, errors.WithStack(ErrRefused)
 	}
-	return err == nil, errors.WithStackIf(err)
+	if err != nil {
+		return 0, errors.WithStack(err)
+	}
+	return lease, nil
 }
 
 func (r *upnpRouter) Close(ctx context.Context, port Port) error {
@@ -376,32 +379,30 @@ func (r *pmpRouter) ExternalIP(ctx context.Context) netip.Addr {
 	return usable(netip.AddrFrom4(res.ExternalIPAddress).String())
 }
 
-func (r *pmpRouter) Open(ctx context.Context, port Port) (bool, error) {
+func (r *pmpRouter) Open(ctx context.Context, port Port) (time.Duration, error) {
 	if port.Port < 1024 {
 		// Most routers do not allow these. A router that offers another port instead
 		// can take minutes to go through them all, and does not answer until then.
-		return false, errors.WithStack(ErrRefused)
+		return 0, errors.WithStack(ErrRefused)
 	}
 	client, err := r.client(ctx)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	res, err := client.AddPortMapping(port.Protocol, port.Port, port.Port, int(lease/time.Second))
 	if err != nil {
 		if _, ok := pmpCode(err); ok {
-			return false, errors.WithStack(ErrRefused)
+			return 0, errors.WithStack(ErrRefused)
 		}
-		return false, errors.WithStack(err)
+		return 0, errors.WithStack(err)
 	}
 	if int(res.MappedExternalPort) != port.Port {
 		// The router picks another port if somebody has this one, which is of no use.
-		if err := r.Close(ctx, port); err != nil {
-			// Not a conflict yet, so that it is closed later.
-			return false, err
-		}
-		return false, errors.WithStack(ErrConflict)
+		// It is left to run out, because something else on this machine may have asked
+		// for it, and the router does not tell.
+		return 0, errors.WithStack(ErrConflict)
 	}
-	return true, nil
+	return time.Duration(res.PortMappingLifetimeInSeconds) * time.Second, nil
 }
 
 func (r *pmpRouter) Close(ctx context.Context, port Port) error {

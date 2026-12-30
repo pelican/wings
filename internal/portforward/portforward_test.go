@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"emperror.dev/errors"
 
@@ -20,6 +21,8 @@ type fakeRouter struct {
 	errs   map[Port]error
 	theirs map[Port]bool
 	closes error
+	// granted is how long ports stay open, if not as long as asked.
+	granted time.Duration
 	// opening is called before a port is opened.
 	opening func()
 }
@@ -30,20 +33,23 @@ func (r *fakeRouter) ExternalIP(context.Context) netip.Addr {
 	return netip.MustParseAddr("100.64.7.1")
 }
 
-func (r *fakeRouter) Open(_ context.Context, port Port) (bool, error) {
+func (r *fakeRouter) Open(_ context.Context, port Port) (time.Duration, error) {
 	if r.opening != nil {
 		r.opening()
 	}
 	if err := r.errs[port]; err != nil {
-		return false, err
+		return 0, err
 	}
 	if r.theirs[port] {
-		return false, nil
+		return 0, nil
 	}
 	if !slices.Contains(r.open, port) {
 		r.open = append(r.open, port)
 	}
-	return true, nil
+	if r.granted > 0 {
+		return r.granted, nil
+	}
+	return lease, nil
 }
 
 func (r *fakeRouter) Close(_ context.Context, port Port) error {
@@ -239,6 +245,61 @@ func TestPortWithARefusedRenewalIsClosedLater(t *testing.T) {
 	}
 	if len(router.open) != 0 {
 		t.Fatalf("got %v open", router.open)
+	}
+}
+
+func TestPortsAreRenewedBeforeTheyRunOut(t *testing.T) {
+	router := &fakeRouter{granted: 5 * time.Minute}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	if !m.isDue() || m.isDue() {
+		t.Fatal("the first renewal is not due once")
+	}
+	if _, err := m.Set(t.Context(), []Port{java}); err != nil {
+		t.Fatal(err)
+	}
+	if wait := time.Until(m.due); wait > 150*time.Second {
+		t.Fatalf("the next renewal is in %s", wait)
+	}
+}
+
+func TestNextTimeBeginsWhereTheTimeWasUp(t *testing.T) {
+	router := &fakeRouter{errs: map[Port]error{}}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	m.isDue()
+	m.saved.Ports = []Port{java, valheim, website}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	router.opening = func() {
+		if len(router.open) == 1 {
+			cancel()
+			router.errs[valheim] = context.Canceled
+		}
+	}
+	m.renew(ctx)
+	if wait := time.Until(m.due); m.first != 1 || wait > checkTime {
+		t.Fatalf("begins with port %d in %s", m.first, wait)
+	}
+
+	router.opening, router.errs, router.open = nil, nil, nil
+	m.renew(t.Context())
+	if !slices.Equal(router.open, []Port{valheim, website, java}) {
+		t.Fatalf("got %v open", router.open)
+	}
+	if ports := m.Last().Ports; len(ports) != 3 || ports[0].Port != java || ports[0].State != StateOpen {
+		t.Fatalf("got %v", ports)
+	}
+}
+
+func TestPortThatCouldNotBeClosedIsStillOpen(t *testing.T) {
+	router := &fakeRouter{}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	if _, err := m.Set(t.Context(), []Port{java}); err != nil {
+		t.Fatal(err)
+	}
+	router.closes = errors.New("no answer")
+	status, err := m.Set(t.Context(), nil)
+	if err != nil || !slices.Equal(status.Ports, []Result{{java, StateOpen}}) {
+		t.Fatalf("got %v, %v", status.Ports, err)
 	}
 }
 

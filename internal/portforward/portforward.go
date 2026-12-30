@@ -25,6 +25,10 @@ const (
 	// forgotten them.
 	Interval = 10 * time.Minute
 
+	// checkTime is how often is checked whether that is due. Some routers want it
+	// sooner.
+	checkTime = time.Minute
+
 	// updateTime is how long everything may take together.
 	updateTime = 45 * time.Second
 )
@@ -93,6 +97,10 @@ type Manager struct {
 	mu     sync.Mutex
 	saved  saved
 	loaded bool
+	// due is when the ports have to be renewed.
+	due time.Time
+	// first is the port to begin with, if there was no time for all of them.
+	first int
 	// answered is whether the router answered the last time, so that a change is only
 	// logged once.
 	answered bool
@@ -125,15 +133,34 @@ func mappingName(uuid string) string {
 
 // Run renews the ports until the context is canceled.
 func (m *Manager) Run(ctx context.Context) {
-	ticker := time.NewTicker(Interval)
+	ticker := time.NewTicker(checkTime)
 	defer ticker.Stop()
 	for {
-		m.renew(ctx)
+		if m.isDue() {
+			m.renew(ctx)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+func (m *Manager) isDue() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if time.Now().Before(m.due) {
+		return false
+	}
+	m.due = time.Now().Add(Interval)
+	return true
+}
+
+// renewIn makes the next renewal come sooner than usual.
+func (m *Manager) renewIn(wait time.Duration) {
+	if due := time.Now().Add(wait); due.Before(m.due) {
+		m.due = due
 	}
 }
 
@@ -248,8 +275,9 @@ func (m *Manager) ask(ctx context.Context) Status {
 			continue
 		}
 		if err := router.Close(ctx, port); err != nil {
-			// It is tried again the next time.
+			// It is tried again the next time, and open until then.
 			opened = append(opened, port)
+			status.Ports = append(status.Ports, Result{port, StateOpen})
 			log.WithFields(log.Fields{"port": port, "error": err}).Warn("failed to close a port on the router")
 			continue
 		}
@@ -268,10 +296,23 @@ func (m *Manager) ask(ctx context.Context) Status {
 		return status
 	}
 
-	for _, port := range m.saved.Ports {
-		ours, err := router.Open(ctx, port)
+	results := make([]Result, len(m.saved.Ports))
+	for i, port := range m.saved.Ports {
+		results[i] = Result{port, StateFailed}
+	}
+	for n := range results {
+		i := (m.first + n) % len(results)
+		port := results[i].Port
+		granted, err := router.Open(ctx, port)
+		if err != nil && ctx.Err() != nil {
+			// The next time begins here, so that the last ports get their turn too.
+			m.first = i
+			m.renewIn(checkTime)
+			break
+		}
 		switch {
-		case err == nil && ours:
+		case err == nil && granted > 0:
+			m.renewIn(granted / 2)
 			if !slices.Contains(before, port) {
 				log.WithField("port", port).Info("opened a port on the router")
 			}
@@ -281,11 +322,13 @@ func (m *Manager) ask(ctx context.Context) Status {
 			// It is not ours to close. After any other error it could be open.
 			opened = slices.DeleteFunc(opened, func(p Port) bool { return p == port })
 		}
-		status.Ports = append(status.Ports, Result{port, stateOf(err)})
+		results[i].State = stateOf(err)
 		if err != nil {
 			log.WithFields(log.Fields{"port": port, "error": err}).Debug("failed to open a port on the router")
 		}
 	}
+
+	status.Ports = append(status.Ports, results...)
 
 	if err := m.remember(opened); err != nil {
 		log.WithField("error", err).Error("failed to remember the ports that are open on the router")
