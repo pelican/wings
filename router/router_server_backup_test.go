@@ -122,7 +122,7 @@ func (backupTestEnvironment) Start(context.Context) error { return nil }
 
 func (backupTestEnvironment) Stop(context.Context) error { return nil }
 
-func (backupTestEnvironment) WaitForStop(context.Context, time.Duration, bool) error {
+func (backupTestEnvironment) WaitForStop(context.Context, time.Duration, bool, ...time.Duration) error {
 	return nil
 }
 

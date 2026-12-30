@@ -16,6 +16,10 @@ import (
 	"github.com/pelican/wings/remote"
 )
 
+// defaultSignalTimeout is how long a process gets to shut down after a signal
+// before it is killed.
+const defaultSignalTimeout = 10 * time.Second
+
 // OnBeforeStart run before the container starts and get the process
 // configuration from the Panel. This is important since we use this to check
 // configuration files as well as ensure we always have the latest version of
@@ -138,6 +142,12 @@ func (e *Environment) Start(ctx context.Context) error {
 // since this will return as soon as the command is sent, rather than waiting
 // for the process to be completed stopped.
 func (e *Environment) Stop(ctx context.Context) error {
+	return e.stop(ctx, defaultSignalTimeout)
+}
+
+// stop is Stop with the time a process that is stopped using a signal gets to
+// shut down before it is killed.
+func (e *Environment) stop(ctx context.Context, signalTimeout time.Duration) error {
 	e.mu.RLock()
 	s := e.meta.Stop
 	e.mu.RUnlock()
@@ -161,7 +171,7 @@ func (e *Environment) Stop(ctx context.Context) error {
 		default:
 			signal = "SIGKILL"
 		}
-		return e.Terminate(ctx, signal)
+		return e.terminate(ctx, signal, signalTimeout)
 	}
 
 	// If the process is already offline don't switch it back to stopping. Just leave it how
@@ -210,7 +220,15 @@ func (e *Environment) Stop(ctx context.Context) error {
 // Calls to Environment.Terminate() in this function use the context passed
 // through since we don't want to prevent termination of the server instance
 // just because the context.WithTimeout() has expired.
-func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, terminate bool) error {
+//
+// A server that is stopped using a signal is killed after 10 seconds, or after
+// signalTimeout if one is provided. Other servers have the whole duration.
+func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, terminate bool, signalTimeout ...time.Duration) error {
+	timeout := defaultSignalTimeout
+	if len(signalTimeout) > 0 && signalTimeout[0] > 0 {
+		timeout = signalTimeout[0]
+	}
+
 	tctx, cancel := context.WithTimeout(context.Background(), duration)
 	defer cancel()
 
@@ -236,7 +254,7 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 	// We pass through the timed context for this stop action so that if one of the
 	// internal docker calls fails to ever finish before we've exhausted the time limit
 	// the resources get cleaned up, and the execution is stopped.
-	if err := e.Stop(tctx); err != nil {
+	if err := e.stop(tctx, timeout); err != nil {
 		if terminate && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			return doTermination("stop")
 		}
@@ -277,6 +295,12 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 
 // Terminate forcefully terminates the container using the signal provided.
 func (e *Environment) Terminate(ctx context.Context, signal string) error {
+	return e.terminate(ctx, signal, defaultSignalTimeout)
+}
+
+// terminate sends the signal to the container, and kills it if it is still
+// running after the timeout.
+func (e *Environment) terminate(ctx context.Context, signal string, timeout time.Duration) error {
 	c, err := e.ContainerInspect(ctx)
 	if err != nil {
 		// Treat missing containers as an okay error state, means it is obviously
@@ -307,9 +331,8 @@ func (e *Environment) Terminate(ctx context.Context, signal string) error {
 		return errors.WithStack(err)
 	}
 
-	// Wait for up to 10 seconds, polling every 500ms, to check if the container has stopped.
+	// Wait for up to the timeout, polling every 500ms, to check if the container has stopped.
 	const checkInterval = 500 * time.Millisecond
-	const timeout = 10 * time.Second
 
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()
