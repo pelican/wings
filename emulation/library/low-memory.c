@@ -7,6 +7,7 @@
  * addresses itself. Every other request is passed on unchanged.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -50,6 +51,11 @@ void *mmap(void *address, size_t length, int protection, int flags, int file, of
             syscall(SYS_munmap, memory, length);
             wish += STEP;
         }
+
+        /* Nothing is free below 2 GB, which Linux on Intel answers the same way */
+        errno = ENOMEM;
+
+        return MAP_FAILED;
     }
 
     return (void *) syscall(SYS_mmap, address, length, protection, flags, file, offset);
