@@ -21,11 +21,20 @@ static uintptr_t next = FIRST;
 
 void *mmap(void *address, size_t length, int protection, int flags, int file, off_t offset)
 {
-    if ((flags & MAP_32BIT) && address == NULL && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && length > 0 && length < LAST - FIRST) {
+    if ((flags & MAP_32BIT) && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && length > 0) {
         size_t size = (length + 0xffff) & ~(size_t) 0xffff;
         uintptr_t start = __atomic_load_n(&next, __ATOMIC_RELAXED);
         uintptr_t wish = start;
         int wrapped = 0;
+
+        /* Where the caller would like it, but only when that is low enough */
+        if (address != NULL && (uintptr_t) address < LAST) {
+            void *memory = (void *) syscall(SYS_mmap, address, length, protection, flags & ~MAP_32BIT, file, offset);
+            if (memory == MAP_FAILED || (uintptr_t) memory + length <= LAST) {
+                return memory;
+            }
+            syscall(SYS_munmap, memory, length);
+        }
 
         /* Once around, so what was given back is found again */
         while (!wrapped || wish < start) {
