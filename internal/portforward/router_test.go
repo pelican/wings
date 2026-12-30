@@ -1,8 +1,11 @@
 package portforward
 
 import (
+	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -10,18 +13,21 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"emperror.dev/errors"
 	"github.com/huin/goupnp"
 )
 
-type mapping struct{ client, name, lease string }
+type mapping struct{ client, name, lease, internal, enabled string }
 
 // upnpServer is a router that only knows what is needed here.
 type upnpServer struct {
 	ports     map[string]mapping
 	permanent bool
-	control   string
+	// broken makes the router fail to say who has a port.
+	broken  bool
+	control string
 }
 
 var tag = regexp.MustCompile(`<(New\w+)>([^<]*)</`)
@@ -50,11 +56,15 @@ func (s *upnpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GetExternalIPAddress":
 		result = "<NewExternalIPAddress>203.0.113.5</NewExternalIPAddress>"
 	case "GetSpecificPortMappingEntry":
+		if s.broken {
+			fail(upnpActionFailed)
+			return
+		}
 		if !exists {
 			fail(upnpNoSuchEntry)
 			return
 		}
-		result = "<NewInternalPort>1</NewInternalPort><NewInternalClient>" + entry.client + "</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>" + entry.name + "</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration>"
+		result = "<NewInternalPort>" + entry.internal + "</NewInternalPort><NewInternalClient>" + entry.client + "</NewInternalClient><NewEnabled>" + entry.enabled + "</NewEnabled><NewPortMappingDescription>" + entry.name + "</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration>"
 	case "AddPortMapping":
 		switch {
 		case args["NewExternalPort"] == "80":
@@ -67,7 +77,7 @@ func (s *upnpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(upnpOnlyPermanentLeases)
 			return
 		}
-		s.ports[key] = mapping{args["NewInternalClient"], args["NewPortMappingDescription"], args["NewLeaseDuration"]}
+		s.ports[key] = mapping{args["NewInternalClient"], args["NewPortMappingDescription"], args["NewLeaseDuration"], args["NewInternalPort"], args["NewEnabled"]}
 	case "DeletePortMapping":
 		if !exists {
 			fail(upnpNoSuchEntry)
@@ -95,9 +105,11 @@ func connect(t *testing.T, s *upnpServer) wanConnection {
 
 func TestUPnPRouter(t *testing.T) {
 	s := &upnpServer{control: "/control", ports: map[string]mapping{
-		"25566/TCP": {"192.168.1.20", "by hand", "0"},
-		"25567/TCP": {"192.168.1.30", "Wings other", "0"},
-		"25568/TCP": {"192.168.1.19", "Wings 1234", "0"},
+		"25566/TCP": {"192.168.1.20", "by hand", "0", "25566", "1"},
+		"25567/TCP": {"192.168.1.30", "Wings other", "0", "25567", "1"},
+		"25568/TCP": {"192.168.1.19", "Wings 1234", "0", "25568", "1"},
+		"25570/TCP": {"192.168.1.20", "by hand", "0", "80", "1"},
+		"25571/TCP": {"192.168.1.20", "by hand", "0", "25571", "0"},
 	}}
 	r := &upnpRouter{wan: connect(t, s), machine: "192.168.1.20", name: "Wings 1234"}
 	ctx := t.Context()
@@ -115,13 +127,16 @@ func TestUPnPRouter(t *testing.T) {
 		// From before this machine got another address.
 		25568: {true, nil},
 		80:    {false, ErrRefused},
+		// These lead to this machine, but not to this port, or they are switched off.
+		25570: {false, ErrConflict},
+		25571: {false, ErrConflict},
 	} {
 		ours, err := r.Open(ctx, Port{port, "tcp"})
 		if ours != want.ours || !errors.Is(err, want.err) {
 			t.Errorf("%d: got %v, %v", port, ours, err)
 		}
 	}
-	if got := s.ports["25565/TCP"]; got != (mapping{"192.168.1.20", "Wings 1234", "3600"}) {
+	if got := s.ports["25565/TCP"]; got != (mapping{"192.168.1.20", "Wings 1234", "3600", "25565", "1"}) {
 		t.Errorf("got %+v", got)
 	}
 	if got := s.ports["25568/TCP"].client; got != "192.168.1.20" {
@@ -137,7 +152,7 @@ func TestUPnPRouter(t *testing.T) {
 			t.Errorf("%d: %v", port, err)
 		}
 	}
-	if len(s.ports) != 2 {
+	if len(s.ports) != 4 {
 		t.Errorf("got %v left", s.ports)
 	}
 }
@@ -150,6 +165,71 @@ func TestUPnPRouterWithPermanentPorts(t *testing.T) {
 	}
 	if got := s.ports["25565/TCP"].lease; got != "0" {
 		t.Fatalf("got a lease of %s", got)
+	}
+}
+
+func TestUPnPPortIsKeptIfItsOwnerIsUnknown(t *testing.T) {
+	s := &upnpServer{control: "/control", ports: map[string]mapping{
+		"25565/TCP": {"192.168.1.30", "Wings other", "0", "25565", "1"},
+	}, broken: true}
+	r := &upnpRouter{wan: connect(t, s), machine: "192.168.1.20", name: "Wings 1234"}
+	if err := r.Close(t.Context(), java); err == nil {
+		t.Error("closing worked without knowing whose port it is")
+	}
+	if len(s.ports) != 1 {
+		t.Error("the port of another device was closed")
+	}
+}
+
+// pmpServer answers NAT-PMP requests on this machine. It gives every port away as
+// another one, and does not answer when a port is closed.
+func pmpServer(t *testing.T) {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:5351")
+	if err != nil {
+		t.Skip("the port of NAT-PMP is in use:", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	go func() {
+		request := make([]byte, 64)
+		for {
+			n, from, err := conn.ReadFrom(request)
+			if err != nil {
+				return
+			}
+			if n != 12 || binary.BigEndian.Uint32(request[8:12]) == 0 {
+				continue
+			}
+			answer := make([]byte, 16)
+			answer[1] = 128 + request[1]
+			copy(answer[8:10], request[4:6])
+			binary.BigEndian.PutUint16(answer[10:12], 40000)
+			copy(answer[12:16], request[8:12])
+			_, _ = conn.WriteTo(answer, from)
+		}
+	}()
+}
+
+func TestNATPMPKeepsAPortThatCouldNotBeClosed(t *testing.T) {
+	pmpServer(t)
+	r := &pmpRouter{address: net.IPv4(127, 0, 0, 1)}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	if _, err := r.Open(ctx, website); !errors.Is(err, ErrRefused) {
+		t.Errorf("got %v for a port below 1024", err)
+	}
+
+	start := time.Now()
+	if ours, err := r.Open(ctx, java); ours || err == nil || errors.Is(err, ErrConflict) || errors.Is(err, ErrRefused) {
+		t.Errorf("got %v, %v", ours, err)
+	}
+	// The time of the context is up now, so nothing else is asked.
+	if _, err := r.Open(ctx, valheim); err == nil {
+		t.Error("the router was asked after the time was up")
+	}
+	if took := time.Since(start); took > 1500*time.Millisecond {
+		t.Errorf("took %s", took)
 	}
 }
 

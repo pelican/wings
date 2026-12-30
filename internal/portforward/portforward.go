@@ -175,9 +175,11 @@ func (m *Manager) Set(ctx context.Context, ports []Port) (Status, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	previous := m.saved.Ports
 	m.saved.Ports = unique(ports)
 	// Before the router is asked, or a restart in between would forget a port.
 	if err := m.save(); err != nil {
+		m.saved.Ports = previous
 		return Status{}, err
 	}
 	// The Panel may give up waiting, but half of the ports would be of no use.
@@ -240,15 +242,27 @@ func (m *Manager) ask(ctx context.Context) Status {
 		log.WithField("port", port).Info("closed a port on the router")
 	}
 
+	// Remembered before they are opened, or a restart in between would leave a port
+	// open that nobody closes.
+	before := opened
+	opened = unique(append(slices.Clone(opened), m.saved.Ports...))
+	if err := m.remember(opened); err != nil {
+		log.WithField("error", err).Error("failed to remember the ports to open on the router")
+		for _, port := range m.saved.Ports {
+			status.Ports = append(status.Ports, Result{port, StateFailed})
+		}
+		return status
+	}
+
 	for _, port := range m.saved.Ports {
 		ours, err := router.Open(ctx, port)
-		known := slices.Contains(opened, port)
 		switch {
-		case err == nil && ours && !known:
-			opened = append(opened, port)
-			log.WithField("port", port).Info("opened a port on the router")
-		case known && (errors.Is(err, ErrConflict) || (err == nil && !ours)):
-			// Somebody else has it now, so it is not ours to close.
+		case err == nil && ours:
+			if !slices.Contains(before, port) {
+				log.WithField("port", port).Info("opened a port on the router")
+			}
+		case err == nil, errors.Is(err, ErrConflict), errors.Is(err, ErrRefused):
+			// It is not ours to close. After any other error it could be open.
 			opened = slices.DeleteFunc(opened, func(p Port) bool { return p == port })
 		}
 		status.Ports = append(status.Ports, Result{port, stateOf(err)})
@@ -257,13 +271,24 @@ func (m *Manager) ask(ctx context.Context) Status {
 		}
 	}
 
-	if !slices.Equal(opened, m.saved.Opened) {
-		m.saved.Opened = opened
-		if err := m.save(); err != nil {
-			log.WithField("error", err).Error("failed to remember the ports that are open on the router")
-		}
+	if err := m.remember(opened); err != nil {
+		log.WithField("error", err).Error("failed to remember the ports that are open on the router")
 	}
 	return status
+}
+
+// remember saves which ports Wings may have open on the router.
+func (m *Manager) remember(opened []Port) error {
+	if slices.Equal(opened, m.saved.Opened) {
+		return nil
+	}
+	previous := m.saved.Opened
+	m.saved.Opened = slices.Clone(opened)
+	if err := m.save(); err != nil {
+		m.saved.Opened = previous
+		return err
+	}
+	return nil
 }
 
 func stateOf(err error) State {

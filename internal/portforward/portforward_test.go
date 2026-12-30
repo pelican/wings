@@ -20,6 +20,8 @@ type fakeRouter struct {
 	errs   map[Port]error
 	theirs map[Port]bool
 	closes error
+	// opening is called before a port is opened.
+	opening func()
 }
 
 func (r *fakeRouter) Protocol() string { return "upnp" }
@@ -29,6 +31,9 @@ func (r *fakeRouter) ExternalIP(context.Context) netip.Addr {
 }
 
 func (r *fakeRouter) Open(_ context.Context, port Port) (bool, error) {
+	if r.opening != nil {
+		r.opening()
+	}
 	if err := r.errs[port]; err != nil {
 		return false, err
 	}
@@ -152,6 +157,64 @@ func TestPortOfSomebodyElseIsNotClosed(t *testing.T) {
 	}
 	if !slices.Equal(router.open, []Port{java}) {
 		t.Fatal("a port that was opened by hand was closed")
+	}
+}
+
+func TestPortIsRememberedBeforeItIsOpened(t *testing.T) {
+	router := &fakeRouter{}
+	find := func(context.Context) (Router, error) { return router, nil }
+	m := manager(t, find)
+	var saved []byte
+	router.opening = func() { saved, _ = os.ReadFile(m.path) }
+	if _, err := m.Set(t.Context(), []Port{java}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wings stopped right after the port was opened, and then it left the list.
+	if err := os.WriteFile(m.path, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m = &Manager{path: m.path, find: find}
+	if err := m.load(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Set(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(router.open) != 0 {
+		t.Fatalf("got %v open", router.open)
+	}
+}
+
+func TestPortThatMayBeOpenIsClosedLater(t *testing.T) {
+	router := &fakeRouter{errs: map[Port]error{java: errors.New("timeout")}, open: []Port{java}}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	if _, err := m.Set(t.Context(), []Port{java}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Set(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(router.open) != 0 {
+		t.Fatalf("got %v open", router.open)
+	}
+}
+
+func TestListIsKeptIfTheNewOneCannotBeSaved(t *testing.T) {
+	router := &fakeRouter{}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	if _, err := m.Set(t.Context(), []Port{java}); err != nil {
+		t.Fatal(err)
+	}
+	path := m.path
+	m.path = filepath.Join(t.TempDir(), "missing", "port-forwards.json")
+	if _, err := m.Set(t.Context(), []Port{valheim}); err == nil {
+		t.Fatal("saving did not fail")
+	}
+	m.path = path
+	m.renew(t.Context())
+	if !slices.Equal(router.open, []Port{java}) {
+		t.Fatalf("got %v open", router.open)
 	}
 }
 

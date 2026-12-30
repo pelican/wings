@@ -255,9 +255,11 @@ func (r *upnpRouter) ExternalIP(ctx context.Context) netip.Addr {
 
 func (r *upnpRouter) Open(ctx context.Context, port Port) (bool, error) {
 	protocol := strings.ToUpper(port.Protocol)
-	_, client, _, name, _, err := r.wan.GetSpecificPortMappingEntryCtx(ctx, "", uint16(port.Port), protocol)
+	internal, client, enabled, name, _, err := r.wan.GetSpecificPortMappingEntryCtx(ctx, "", uint16(port.Port), protocol)
 	if err == nil && client != "" && name != r.name {
-		if client == r.machine {
+		// Something else opened it for this machine, which only helps if it leads to
+		// the same port.
+		if client == r.machine && enabled && internal == uint16(port.Port) {
 			return false, nil
 		}
 		return false, errors.WithStack(ErrConflict)
@@ -289,7 +291,11 @@ func (r *upnpRouter) Open(ctx context.Context, port Port) (bool, error) {
 func (r *upnpRouter) Close(ctx context.Context, port Port) error {
 	protocol := strings.ToUpper(port.Protocol)
 	_, client, _, name, _, err := r.wan.GetSpecificPortMappingEntryCtx(ctx, "", uint16(port.Port), protocol)
-	if upnpCode(err) == upnpNoSuchEntry || (err == nil && client != "" && (name != r.name || client != r.machine)) {
+	if err != nil && upnpCode(err) != upnpNoSuchEntry {
+		// It could belong to another device by now.
+		return errors.WithStack(err)
+	}
+	if err != nil || (client != "" && (name != r.name || client != r.machine)) {
 		return nil
 	}
 	if err := r.wan.DeletePortMappingCtx(ctx, "", uint16(port.Port), protocol); err != nil && upnpCode(err) != upnpNoSuchEntry {
@@ -308,19 +314,42 @@ func upnpCode(err error) int {
 }
 
 type pmpRouter struct {
-	client *natpmp.Client
+	address net.IP
 }
 
-func findPMP(ctx context.Context, network Network) Router {
+// client returns a client that does not wait longer than the context allows. The
+// library does not know contexts.
+func (r *pmpRouter) client(ctx context.Context) (*natpmp.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.WithStack(err)
+	}
 	timeout := searchTime
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = min(timeout, time.Until(deadline))
 	}
-	r := &pmpRouter{client: natpmp.NewClientWithTimeout(net.IP(network.Router.AsSlice()), timeout)}
+	if timeout <= 0 {
+		return nil, errors.WithStack(context.DeadlineExceeded)
+	}
+	return natpmp.NewClientWithTimeout(r.address, timeout), nil
+}
+
+// pmpCode returns the result code that the router answered. The library has no type
+// for those errors.
+func pmpCode(err error) (string, bool) {
+	code, ok := strings.CutPrefix(err.Error(), "Non-zero result code ")
+	return code, ok
+}
+
+func findPMP(ctx context.Context, network Network) Router {
+	r := &pmpRouter{address: net.IP(network.Router.AsSlice())}
+	client, err := r.client(ctx)
+	if err != nil {
+		return nil
+	}
 	// A router without an address on the internet answers too, with an error. The
-	// library has no type for those. The first one is a version it does not speak.
-	if _, err := r.client.GetExternalAddress(); err != nil {
-		if code, ok := strings.CutPrefix(err.Error(), "Non-zero result code "); !ok || strings.HasPrefix(code, "1 ") {
+	// first one is a version it does not speak.
+	if _, err := client.GetExternalAddress(); err != nil {
+		if code, ok := pmpCode(err); !ok || strings.HasPrefix(code, "1 ") {
 			return nil
 		}
 	}
@@ -329,29 +358,52 @@ func findPMP(ctx context.Context, network Network) Router {
 
 func (r *pmpRouter) Protocol() string { return "nat-pmp" }
 
-func (r *pmpRouter) ExternalIP(context.Context) netip.Addr {
-	res, err := r.client.GetExternalAddress()
+func (r *pmpRouter) ExternalIP(ctx context.Context) netip.Addr {
+	client, err := r.client(ctx)
+	if err != nil {
+		return netip.Addr{}
+	}
+	res, err := client.GetExternalAddress()
 	if err != nil {
 		return netip.Addr{}
 	}
 	return usable(netip.AddrFrom4(res.ExternalIPAddress).String())
 }
 
-func (r *pmpRouter) Open(_ context.Context, port Port) (bool, error) {
-	res, err := r.client.AddPortMapping(port.Protocol, port.Port, port.Port, int(lease/time.Second))
-	if err != nil {
+func (r *pmpRouter) Open(ctx context.Context, port Port) (bool, error) {
+	if port.Port < 1024 {
+		// Most routers do not allow these. A router that offers another port instead
+		// can take minutes to go through them all, and does not answer until then.
 		return false, errors.WithStack(ErrRefused)
+	}
+	client, err := r.client(ctx)
+	if err != nil {
+		return false, err
+	}
+	res, err := client.AddPortMapping(port.Protocol, port.Port, port.Port, int(lease/time.Second))
+	if err != nil {
+		if _, ok := pmpCode(err); ok {
+			return false, errors.WithStack(ErrRefused)
+		}
+		return false, errors.WithStack(err)
 	}
 	if int(res.MappedExternalPort) != port.Port {
 		// The router picks another port if somebody has this one, which is of no use.
-		_, _ = r.client.AddPortMapping(port.Protocol, port.Port, 0, 0)
+		if err := r.Close(ctx, port); err != nil {
+			// Not a conflict yet, so that it is closed later.
+			return false, err
+		}
 		return false, errors.WithStack(ErrConflict)
 	}
 	return true, nil
 }
 
-func (r *pmpRouter) Close(_ context.Context, port Port) error {
-	_, err := r.client.AddPortMapping(port.Protocol, port.Port, 0, 0)
+func (r *pmpRouter) Close(ctx context.Context, port Port) error {
+	client, err := r.client(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = client.AddPortMapping(port.Protocol, port.Port, 0, 0)
 	return errors.WithStackIf(err)
 }
 
