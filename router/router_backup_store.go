@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -251,12 +252,19 @@ func createPartialBackup(path string) (f *os.File, err error) {
 	return nil, err
 }
 
-// withoutUrlQuery removes the query from the URL in an error of the HTTP client.
-// It has the token for the download, which should not end up in the logs.
+// urlQuery matches the query of a quoted URL in an error message.
+var urlQuery = regexp.MustCompile(`\?(\\.|[^"\\])*`)
+
+// withoutUrlQuery removes the query from the URLs in an error of the HTTP client.
+// It has the token for the download, which should not end up in the logs. The inner
+// error has a URL too when the other node redirects to one that can't be parsed.
 func withoutUrlQuery(err error) error {
 	var e *url.Error
 	if errors.As(err, &e) {
 		e.URL, _, _ = strings.Cut(e.URL, "?")
+		if e.Err != nil && strings.Contains(e.Err.Error(), "?") {
+			e.Err = errors.New(urlQuery.ReplaceAllString(e.Err.Error(), ""))
+		}
 	}
 	return err
 }

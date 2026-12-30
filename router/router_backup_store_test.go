@@ -257,3 +257,24 @@ func TestStoreBackupErrorHasNoToken(t *testing.T) {
 		t.Fatalf("expected an error without the token, got %v", err)
 	}
 }
+
+func TestStoreBackupErrorOmitsTokenOfBrokenRedirect(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/moved/%zz?token=secret value")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer other.Close()
+
+	req, err := http.NewRequest(http.MethodGet, other.URL+"/download/backup?token=secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = other.Client().Do(req)
+	if err == nil || !strings.Contains(err.Error(), "secret") {
+		t.Fatalf("expected the HTTP client to report the whole URL, got %v", err)
+	}
+	err = withoutUrlQuery(err)
+	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "value") || !strings.Contains(err.Error(), "/moved/%zz") {
+		t.Fatalf("expected an error without the token, got %v", err)
+	}
+}
