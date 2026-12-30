@@ -26,7 +26,7 @@ func (s *Server) SyncWithEnvironment() {
 		Mounts:      s.Mounts(),
 		Allocations: cfg.Allocations,
 		Limits:      cfg.Build,
-		Labels:      cfg.Labels,
+		Labels:      cfg.ContainerLabels(),
 	})
 
 	// Environments that track the container image and the stop configuration
