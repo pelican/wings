@@ -25,6 +25,8 @@ type fakeRouter struct {
 	granted time.Duration
 	// opening is called before a port is opened.
 	opening func()
+	// closing is called before a port is closed.
+	closing func(ctx context.Context)
 }
 
 func (r *fakeRouter) Protocol() string { return "upnp" }
@@ -52,7 +54,10 @@ func (r *fakeRouter) Open(_ context.Context, port Port) (time.Duration, error) {
 	return lease, nil
 }
 
-func (r *fakeRouter) Close(_ context.Context, port Port) error {
+func (r *fakeRouter) Close(ctx context.Context, port Port) error {
+	if r.closing != nil {
+		r.closing(ctx)
+	}
 	if r.closes != nil {
 		return r.closes
 	}
@@ -287,6 +292,44 @@ func TestNextTimeBeginsWhereTheTimeWasUp(t *testing.T) {
 	}
 	if ports := m.Last().Ports; len(ports) != 3 || ports[0].Port != java || ports[0].State != StateOpen {
 		t.Fatalf("got %v", ports)
+	}
+}
+
+func TestRouterThatIsAwayIsAskedAgainSoon(t *testing.T) {
+	router, away := &fakeRouter{}, error(ErrNoRouter)
+	m := manager(t, func(context.Context) (Router, error) { return router, away })
+	m.isDue()
+	if _, err := m.Set(t.Context(), []Port{java}); err != nil {
+		t.Fatal(err)
+	}
+	if wait := time.Until(m.due); wait <= checkTime {
+		t.Fatalf("a router that never answered is asked again in %s", wait)
+	}
+	away = nil
+	m.renew(t.Context())
+	away = ErrNoRouter
+	m.renew(t.Context())
+	if wait := time.Until(m.due); wait > checkTime {
+		t.Fatalf("the next renewal is in %s", wait)
+	}
+}
+
+func TestClosingLeavesTimeForOtherPorts(t *testing.T) {
+	router := &fakeRouter{}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	if _, err := m.Set(t.Context(), []Port{java}); err != nil {
+		t.Fatal(err)
+	}
+	router.closing = func(ctx context.Context) {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > closeTime {
+			t.Errorf("closing may take until %s", deadline)
+		}
+	}
+	if _, err := m.Set(t.Context(), []Port{valheim}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(router.open, []Port{valheim}) {
+		t.Fatalf("got %v open", router.open)
 	}
 }
 

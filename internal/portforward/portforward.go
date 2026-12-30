@@ -31,6 +31,10 @@ const (
 
 	// updateTime is how long everything may take together.
 	updateTime = 45 * time.Second
+
+	// closeTime is the part of that for closing ports, so that the ones to keep open
+	// are always reached.
+	closeTime = updateTime / 3
 )
 
 // ErrDisabled is returned if the owner of this machine does not allow it.
@@ -257,6 +261,10 @@ func (m *Manager) ask(ctx context.Context) Status {
 			log.WithField("error", err).Warn("the router no longer answers, so its ports can't be renewed")
 		}
 		m.answered = false
+		if len(m.saved.Opened) > 0 {
+			// It may only be restarting, and has forgotten its ports then.
+			m.renewIn(checkTime)
+		}
 		for _, port := range m.saved.Ports {
 			status.Ports = append(status.Ports, Result{port, StateFailed})
 		}
@@ -268,13 +276,15 @@ func (m *Manager) ask(ctx context.Context) Status {
 		status.ExternalIP = ip.String()
 	}
 
+	closing, stop := context.WithTimeout(ctx, closeTime)
+	defer stop()
 	opened := []Port{}
 	for _, port := range m.saved.Opened {
 		if slices.Contains(m.saved.Ports, port) {
 			opened = append(opened, port)
 			continue
 		}
-		if err := router.Close(ctx, port); err != nil {
+		if err := router.Close(closing, port); err != nil {
 			// It is tried again the next time, and open until then.
 			opened = append(opened, port)
 			status.Ports = append(status.Ports, Result{port, StateOpen})
