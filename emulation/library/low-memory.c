@@ -21,7 +21,7 @@ static uintptr_t next = FIRST;
 
 void *mmap(void *address, size_t length, int protection, int flags, int file, off_t offset)
 {
-    if ((flags & MAP_32BIT) && address == NULL && !(flags & MAP_FIXED) && length > 0 && length < LAST - FIRST) {
+    if ((flags & MAP_32BIT) && address == NULL && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && length > 0 && length < LAST - FIRST) {
         size_t size = (length + 0xffff) & ~(size_t) 0xffff;
         uintptr_t start = __atomic_load_n(&next, __ATOMIC_RELAXED);
         uintptr_t wish = start;
