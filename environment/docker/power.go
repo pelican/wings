@@ -13,6 +13,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/pelican/wings/environment"
+	"github.com/pelican/wings/internal/portcheck"
 	"github.com/pelican/wings/remote"
 )
 
@@ -103,6 +104,13 @@ func (e *Environment) Start(ctx context.Context) error {
 	if err := e.OnBeforeStart(ctx); err != nil {
 		return errors.WrapIf(err, "environment/docker: failed to run pre-boot process")
 	}
+
+	// A port check may be answering on the ports of this server.
+	var ports []int
+	for _, mapped := range e.Configuration.Allocations().Mappings {
+		ports = append(ports, mapped...)
+	}
+	defer portcheck.Reserve(ports)()
 
 	// If we cannot start & attach to the container in 30 seconds something has gone
 	// quite sideways, and we should stop trying to avoid a hanging situation.
