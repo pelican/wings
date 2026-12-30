@@ -23,11 +23,19 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
     wings.go
 RUN echo "ID=\"distroless\"" > /etc/os-release
 
-# Stage 2 (Final)
+# Stage 2 (Library for servers that Docker emulates, see the emulation package)
+FROM --platform=$BUILDPLATFORM debian:12-slim AS emulation
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross
+COPY emulation/library/low-memory.c /
+ARG TARGETARCH
+RUN mkdir -p /out && if [ "$TARGETARCH" = "amd64" ]; then x86_64-linux-gnu-gcc -O2 -s -shared -fPIC -o /out/low-memory.so /low-memory.c; fi
+
+# Stage 3 (Final)
 FROM gcr.io/distroless/static:latest
 COPY --from=builder /etc/os-release /etc/os-release
 
 COPY --from=builder /app/wings /usr/bin/
+COPY --from=emulation /out/ /usr/lib/pelican/
 CMD [ "/usr/bin/wings", "--config", "/etc/pelican/config.yml" ]
 
 EXPOSE 8080

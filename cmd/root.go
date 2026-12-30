@@ -33,6 +33,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/pelican/wings/config"
+	"github.com/pelican/wings/emulation"
 	"github.com/pelican/wings/environment"
 	"github.com/pelican/wings/internal/cron"
 	"github.com/pelican/wings/internal/database"
@@ -151,6 +152,11 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	}
 	if err := config.ConfigurePasswd(); err != nil {
 		log.WithField("error", err).Fatal("failed to create passwd files for pelican")
+	}
+	if _, info, err := system.GetDockerInfo(cmd.Context()); err != nil {
+		log.WithField("error", err).Warn("failed to ask docker for its architecture")
+	} else if err := emulation.Configure(info.Architecture); err != nil {
+		log.WithField("error", err).Warn("failed to prepare servers for emulation")
 	}
 	log.WithFields(log.Fields{
 		"username": config.Get().System.Username,

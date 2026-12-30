@@ -12,6 +12,7 @@ import (
 	"github.com/apex/log"
 
 	"github.com/pelican/wings/config"
+	"github.com/pelican/wings/emulation"
 	"github.com/pelican/wings/environment"
 )
 
@@ -61,6 +62,8 @@ func (s *Server) Mounts() []environment.Mount {
 
 		m = append(m, machineIDMount)
 	}
+	m = append(m, emulation.Mounts()...)
+
 	// Also include any of this server's custom mounts when returning them.
 	return append(m, s.customMounts()...)
 }
