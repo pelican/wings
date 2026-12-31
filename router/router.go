@@ -12,6 +12,7 @@ import (
 	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/pelican/wings/config"
+	"github.com/pelican/wings/internal/portforward"
 	"github.com/pelican/wings/remote"
 	"github.com/pelican/wings/router/middleware"
 	wserver "github.com/pelican/wings/server"
@@ -74,7 +75,7 @@ func warnInvalidPanelAllowlist(allowlist []string) {
 }
 
 // Configure configures the routing infrastructure for this daemon instance.
-func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
+func Configure(m *wserver.Manager, client remote.Client, forwards *portforward.Manager) *gin.Engine {
 	gin.SetMode("release")
 
 	router := gin.New()
@@ -133,6 +134,8 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
 	protected.DELETE("/api/system/docker/image/prune", pruneDockerImages)
 	protected.GET("/api/system/ips", getSystemIps)
 	protected.GET("/api/system/utilization", getSystemUtilization)
+	protected.GET("/api/system/port-forwards", getPortForwards(forwards))
+	protected.PUT("/api/system/port-forwards", putPortForwards(forwards))
 	protected.GET("/api/servers", getAllServers)
 	protected.POST("/api/servers", postCreateServer)
 

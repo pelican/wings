@@ -100,7 +100,7 @@ func newUploadTest(t *testing.T, uploadLimit int64, diskLimit int64) *uploadTest
 	manager.Add(s)
 
 	read := &atomic.Int64{}
-	engine := Configure(manager, nil)
+	engine := Configure(manager, nil, nil)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = countingBody{ReadCloser: r.Body, read: read}
 		engine.ServeHTTP(w, r)
