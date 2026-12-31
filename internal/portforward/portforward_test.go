@@ -349,6 +349,7 @@ func TestPortThatCouldNotBeClosedIsStillOpen(t *testing.T) {
 func TestPortsThatWereNotClosedInTimeAreNext(t *testing.T) {
 	router := &fakeRouter{}
 	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	m.isDue()
 	if _, err := m.Set(t.Context(), []Port{java, valheim}); err != nil {
 		t.Fatal(err)
 	}
@@ -362,6 +363,9 @@ func TestPortsThatWereNotClosedInTimeAreNext(t *testing.T) {
 	}
 	if !slices.Equal(m.saved.Opened, []Port{valheim, java}) {
 		t.Fatalf("closes %v the next time", m.saved.Opened)
+	}
+	if wait := time.Until(m.due); wait > checkTime {
+		t.Fatalf("the next time is in %s", wait)
 	}
 }
 

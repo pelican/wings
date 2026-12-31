@@ -300,6 +300,9 @@ func (m *Manager) ask(ctx context.Context) Status {
 	}
 	// The ones that there was no time for are the first to be closed the next time.
 	opened = slices.Concat(opened, waiting, failed)
+	if len(waiting)+len(failed) > 0 {
+		m.renewIn(checkTime)
+	}
 
 	// Remembered before they are opened, or a restart in between would leave a port
 	// open that nobody closes.
