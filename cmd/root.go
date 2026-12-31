@@ -332,7 +332,9 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	}
 
 	forwards := portforward.New()
-	go forwards.Run(cmd.Context())
+	if !config.Get().PortForwarding.Disabled {
+		go forwards.Run(cmd.Context())
+	}
 
 	httpConnections, sftpConnections := connectionLimits()
 	log.WithFields(log.Fields{"http": httpConnections, "sftp": sftpConnections}).Info("limiting the number of open connections, raise the open file limit for Wings to allow more")
