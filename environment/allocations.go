@@ -1,6 +1,7 @@
 package environment
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"strconv"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/apex/log"
 	"github.com/moby/moby/api/types/network"
+	docker_client "github.com/moby/moby/client"
 
 	"github.com/pelican/wings/config"
 )
@@ -35,6 +37,113 @@ type Allocations struct {
 	// Mappings contains all the ports that should be assigned to a given server
 	// attached to the IP they correspond to.
 	Mappings map[string][]int `json:"mappings"`
+
+	// AdditionalNetworks provides additional networks for the docker container to be attached to,
+	// providing the network name and the IP configuration
+	AdditionalNetworks map[string]AdditionalNetwork `json:"additional_networks"`
+}
+
+type AdditionalNetwork struct {
+	IPv4Address string `json:"ipv4_address"`
+	IPv6Address string `json:"ipv6_address"`
+}
+
+// ApplyNetworks adds the server's additional networks to cfg, with the static
+// addresses and gateways they are given. An endpoint that is already configured
+// for a network, such as the environment's default network or the macvlan
+// endpoint, is configured in place, so a static address on the default network
+// is honoured instead of replacing it with an empty endpoint.
+func (a *Allocations) ApplyNetworks(ctx context.Context, cfg *network.NetworkingConfig, client *docker_client.Client) error {
+	if cfg.EndpointsConfig == nil {
+		cfg.EndpointsConfig = make(map[string]*network.EndpointSettings)
+	}
+
+	for networkId, details := range a.AdditionalNetworks {
+		// first, look up the network and fetch the gateway.
+		result, err := client.NetworkInspect(ctx, networkId, docker_client.NetworkInspectOptions{})
+		if err != nil {
+			return fmt.Errorf("failed to look up network %s: %s", networkId, err)
+		}
+
+		// Docker keys endpoints by network name and an endpoint for the same
+		// network must exist only once, so an entry that already refers to it,
+		// for example under the ID given as the network mode, is reused. Without
+		// this the container is attached twice and fails to start.
+		key := result.Network.Name
+		if key == "" {
+			key = networkId
+		}
+		var endpoint *network.EndpointSettings
+		for existingKey, existing := range cfg.EndpointsConfig {
+			if existingKey != networkId && existingKey != key &&
+				(result.Network.ID == "" || existing == nil || existing.NetworkID != result.Network.ID) {
+				continue
+			}
+			if endpoint == nil {
+				endpoint = existing
+			}
+			if existingKey != key {
+				delete(cfg.EndpointsConfig, existingKey)
+			}
+		}
+
+		if endpoint == nil {
+			endpoint = &network.EndpointSettings{}
+		}
+		if endpoint.IPAMConfig == nil {
+			endpoint.IPAMConfig = &network.EndpointIPAMConfig{}
+		}
+		endpoint.NetworkID = result.Network.ID
+
+		v4Gateway, v6Gateway := networkGateways(result.Network.IPAM.Config)
+		if v4Gateway.IsValid() {
+			endpoint.Gateway = v4Gateway
+		}
+		if v6Gateway.IsValid() {
+			endpoint.IPv6Gateway = v6Gateway
+		}
+
+		if details.IPv4Address != "" {
+			addr, err := netip.ParseAddr(details.IPv4Address)
+			if err != nil {
+				return fmt.Errorf("failed to parse IPv4 address %s: %s", details.IPv4Address, err)
+			}
+
+			endpoint.IPAddress = addr
+			endpoint.IPAMConfig.IPv4Address = addr
+		}
+
+		if result.Network.EnableIPv6 && details.IPv6Address != "" {
+			addr, err := netip.ParseAddr(details.IPv6Address)
+			if err != nil {
+				return fmt.Errorf("failed to parse IPv6 address %s: %s", details.IPv6Address, err)
+			}
+
+			endpoint.GlobalIPv6Address = addr
+			endpoint.IPAMConfig.IPv6Address = addr
+		}
+
+		cfg.EndpointsConfig[key] = endpoint
+	}
+
+	return nil
+}
+
+// networkGateways returns the first IPv4 and IPv6 gateway the network is
+// configured with. Docker fills the gateways in when the container connects,
+// but they are set here so an endpoint is complete before it is inspected.
+func networkGateways(ipam []network.IPAMConfig) (v4, v6 netip.Addr) {
+	for _, cfg := range ipam {
+		if !cfg.Gateway.IsValid() {
+			continue
+		}
+		if cfg.Gateway.Is4() && !v4.IsValid() {
+			v4 = cfg.Gateway
+		} else if cfg.Gateway.Is6() && !v6.IsValid() {
+			v6 = cfg.Gateway
+		}
+	}
+	return v4, v6
 }
 
 // Converts the server allocation mappings into a format that can be understood by Docker. While

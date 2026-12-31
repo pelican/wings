@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/apex/log"
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pelican/wings/config"
@@ -125,6 +126,101 @@ func getSystemUtilization(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, u)
+}
+
+func getDockerNetworks(c *gin.Context) {
+	nets, err := system.GetDockerNetworks(c)
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, nets)
+}
+
+// maxDockerNetworkBodySize is the largest network creation request that is read.
+const maxDockerNetworkBodySize = 1 << 16
+
+// Creates a docker network.
+func postDockerNetwork(c *gin.Context) {
+	var req system.DockerNetworkCreate
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxDockerNetworkBodySize)
+	if err := c.BindJSON(&req); err != nil {
+		return
+	}
+	if err := req.Validate(); err != nil {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+		return
+	}
+
+	nw, err := system.CreateDockerNetwork(c, req)
+	if err != nil {
+		abortNetworkError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, nw)
+}
+
+// builtinNetworks are Docker's predefined networks, which cannot be removed.
+var builtinNetworks = map[string]struct{}{
+	"bridge": {},
+	"host":   {},
+	"none":   {},
+}
+
+// Deletes the docker network with the given name or ID. Docker's built-in
+// networks and the network Wings runs servers on cannot be removed.
+func deleteDockerNetwork(c *gin.Context) {
+	// Resolve the network first so that one given by its ID is protected the
+	// same way as one given by name, and so the removal below targets the
+	// network that was guarded rather than a later one reusing its name.
+	id, name, err := system.DockerNetworkIdentity(c, c.Param("network"))
+	if err != nil {
+		abortNetworkError(c, err)
+		return
+	}
+
+	// Docker refuses to remove its own networks too, but then the caller only
+	// gets a generic daemon error rather than being told why.
+	if _, builtin := builtinNetworks[name]; builtin {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"error": "Docker's built-in " + name + " network cannot be removed.",
+		})
+		return
+	}
+
+	// Wings only recreates the network it uses for servers on boot, so removing
+	// it while running would leave every server created afterwards without one.
+	if name == config.Get().Docker.Network.Name {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"error": "This network is the one Wings runs servers on and cannot be removed.",
+		})
+		return
+	}
+
+	// Delete by ID: the name may have been reused by another network since the
+	// inspect above, and that replacement is not what the guards checked.
+	if err := system.DeleteDockerNetwork(c, id); err != nil {
+		abortNetworkError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// abortNetworkError answers a docker network error with the closest HTTP status
+// rather than a generic server error, so the caller can tell a missing network
+// from one that is still in use.
+func abortNetworkError(c *gin.Context, err error) {
+	switch {
+	case cerrdefs.IsNotFound(err):
+		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case cerrdefs.IsAlreadyExists(err), cerrdefs.IsConflict(err),
+		cerrdefs.IsPermissionDenied(err), cerrdefs.IsFailedPrecondition(err):
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case cerrdefs.IsInvalidArgument(err):
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+	default:
+		middleware.CaptureAndAbort(c, err)
+	}
 }
 
 // Returns docker disk utilization
