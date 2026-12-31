@@ -78,7 +78,7 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
 	gin.SetMode("release")
 
 	router := gin.New()
-	router.Use(gin.Recovery())
+	router.Use(gin.Recovery(), middleware.TrackRequests())
 	if err := router.SetTrustedProxies(config.Get().Api.TrustedProxies); err != nil {
 		panic(errors.WithStack(err))
 	}
@@ -128,6 +128,7 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
 	protected := router.Use(middleware.RequireAuthorization())
 	protected.POST("/api/update", postUpdateConfiguration)
 	protected.GET("/api/system", getSystemInformation)
+	protected.POST("/api/system/update", postSystemUpdate)
 	protected.GET("/api/diagnostics", getDiagnostics)
 	protected.GET("/api/system/docker/disk", getDockerDiskUsage)
 	protected.DELETE("/api/system/docker/image/prune", pruneDockerImages)

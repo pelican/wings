@@ -14,6 +14,7 @@ import (
 
 	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/internal/diagnostics"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/router/middleware"
 	"github.com/pelican/wings/router/tokens"
 	"github.com/pelican/wings/server"
@@ -202,7 +203,8 @@ func postCreateServer(c *gin.Context) {
 	// Begin the installation process in the background to not block the request
 	// cycle. If there are any errors they will be logged and communicated back
 	// to the Panel where a reinstall may take place.
-	go func(i *installer.Installer) {
+	work.Go(func() {
+		i := install
 		if err := i.Server().CreateEnvironment(); err != nil {
 			i.Server().Log().WithField("error", err).Error("failed to create server environment during install process")
 			return
@@ -225,7 +227,7 @@ func postCreateServer(c *gin.Context) {
 		} else {
 			log.WithField("server_id", i.Server().ID()).Debug("skipping automatic start after successful server installation")
 		}
-	}(install)
+	})
 
 	c.Status(http.StatusAccepted)
 }

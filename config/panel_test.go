@@ -206,6 +206,21 @@ func TestPanelConfigurationCopiesSlices(t *testing.T) {
 	}
 }
 
+// Whether the Panel may update Wings is up to the owner of the machine.
+func TestPanelConfigurationCannotAllowUpdateRequests(t *testing.T) {
+	c := newPanelTestConfig(t)
+	c.IgnorePanelUpdateRequests = true
+
+	for _, key := range []string{"ignore_panel_update_requests", "IgnorePanelUpdateRequests"} {
+		if err := applyPanelJSON(t, c, `{"`+key+`":false}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !c.IgnorePanelUpdateRequests {
+		t.Fatal("the Panel allowed itself to update Wings")
+	}
+}
+
 // The address change command runs as the user running Wings, so the Panel must not be
 // able to set it.
 func TestPanelConfigurationCannotSetTheAddressChangeCommand(t *testing.T) {

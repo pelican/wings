@@ -20,6 +20,7 @@ import (
 
 	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/internal/models"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/router/downloader"
 	"github.com/pelican/wings/router/middleware"
 	"github.com/pelican/wings/router/tokens"
@@ -367,9 +368,9 @@ func postServerPullRemoteFile(c *gin.Context) {
 		return nil
 	}
 	if !data.Foreground {
-		go func() {
+		work.Go(func() {
 			_ = download()
-		}()
+		})
 		c.JSON(http.StatusAccepted, gin.H{
 			"identifier": dl.Identifier,
 		})
@@ -624,7 +625,9 @@ func postServerUploadFiles(c *gin.Context) {
 		})
 		return
 	}
-	middleware.ClearDeadlines(c)
+	if !middleware.ClearDeadlines(c) {
+		return
+	}
 
 	// Read the files one part at a time and write each straight to the server's
 	// disk. Parsing the whole form first would store every file in a temporary

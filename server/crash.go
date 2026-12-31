@@ -102,5 +102,23 @@ func (s *Server) handleServerCrash() error {
 
 	s.crasher.SetLastCrash(time.Now())
 
-	return errors.Wrap(s.HandlePowerAction(PowerActionStart), "failed to start server after crash detection")
+	return errors.Wrap(s.startAfterCrash(), "failed to start server after crash detection")
+}
+
+// startAfterCrash starts the server. When Wings is about to restart, the server is
+// started by Wings once it is back, or here if Wings doesn't restart after all.
+func (s *Server) startAfterCrash() error {
+	defer s.startPending.Store(false)
+	for {
+		err := s.HandlePowerAction(PowerActionStart)
+		if !errors.Is(err, ErrRestarting) {
+			return err
+		}
+		s.startPending.Store(true)
+		select {
+		case <-s.Context().Done():
+			return err
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

@@ -18,12 +18,12 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
 	"github.com/pelican/wings/config"
 	wnet "github.com/pelican/wings/internal/network"
+	"github.com/pelican/wings/internal/work"
 	"github.com/pelican/wings/router/middleware"
 	"github.com/pelican/wings/server"
 	"github.com/pelican/wings/server/backup"
@@ -97,11 +97,11 @@ func postServerBackup(c *gin.Context) {
 		"request_id": c.GetString("request_id"),
 	})
 
-	go func(b backup.BackupInterface, s *server.Server, logger *log.Entry) {
-		if err := s.Backup(b); err != nil {
+	work.Go(func() {
+		if err := s.Backup(adapter); err != nil {
 			logger.WithField("error", errors.WithStackIf(err)).Error("router: failed to generate server backup")
 		}
-	}(adapter, s, logger)
+	})
 
 	c.Status(http.StatusAccepted)
 }
@@ -208,15 +208,15 @@ func postServerRestoreBackup(c *gin.Context) {
 	}
 
 	if local != nil {
-		go func(s *server.Server, b backup.BackupInterface, logger *log.Entry) {
+		work.Go(func() {
 			logger.Info("starting restoration process for server backup using local driver")
-			if err := s.RestoreBackup(b, nil, data.TruncateDirectory); err != nil {
+			if err := s.RestoreBackup(local, nil, data.TruncateDirectory); err != nil {
 				logger.WithField("error", err).Error("failed to restore local backup to server")
 			}
 			s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from local backup.")
 			s.Events().Publish(server.BackupRestoreCompletedEvent, "")
 			logger.Info("completed server restoration from local backup")
-		}(s, local, logger)
+		})
 		hasError = false
 		c.Status(http.StatusAccepted)
 		return
@@ -260,17 +260,17 @@ func postServerRestoreBackup(c *gin.Context) {
 		return
 	}
 
-	go func(s *server.Server, uuid string, logger *log.Entry) {
+	work.Go(func() {
 		logger.Info("starting restoration process for server backup from remote location")
 		// Any link is streamed the same way, the S3 adapter only reads the archive.
 		// The Panel is notified with the identifier it gave.
-		if err := s.RestoreBackup(backup.NewS3(client, uuid, s.ID(), ""), archive, data.TruncateDirectory); err != nil {
+		if err := s.RestoreBackup(backup.NewS3(client, backupUuid, s.ID(), ""), archive, data.TruncateDirectory); err != nil {
 			logger.WithField("error", errors.WithStack(err)).Error("failed to restore remote backup to server")
 		}
 		s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from remote backup.")
 		s.Events().Publish(server.BackupRestoreCompletedEvent, "")
 		logger.Info("completed server restoration from remote backup")
-	}(s, backupUuid, logger)
+	})
 
 	hasError = false
 	c.Status(http.StatusAccepted)

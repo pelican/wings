@@ -2,9 +2,13 @@ package server
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/pelican/wings/config"
 	"github.com/pelican/wings/environment"
+	"github.com/pelican/wings/internal/work"
 )
 
 // stateEnvironment reports a fixed process state. Calls to any other method of
@@ -97,5 +101,74 @@ func TestLockForIncomingTransferRefusesBusyServer(t *testing.T) {
 				t.Fatal("a refused transfer must release the power lock")
 			}
 		})
+	}
+}
+
+// TestPowerActionsAreRefusedBeforeRestart checks that a power action does not
+// start once Wings is about to restart, because it would be interrupted.
+func TestPowerActionsAreRefusedBeforeRestart(t *testing.T) {
+	s := newTransferLockServer(t, environment.ProcessOfflineState)
+	if !work.Stop() {
+		t.Fatal("expected nothing to be running")
+	}
+	defer work.Resume()
+	if err := s.HandlePowerAction(PowerActionStart); !errors.Is(err, ErrRestarting) {
+		t.Fatalf("expected the start to be refused, got %v", err)
+	}
+}
+
+// TestStartAfterCrashWaitsForRestart checks that a server that crashes right before
+// Wings restarts is saved as running, so that Wings starts it once it is back, and
+// is started here when Wings doesn't restart after all.
+func TestStartAfterCrashWaitsForRestart(t *testing.T) {
+	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.AuthenticationToken = "test-token"
+	cfg.System.RootDirectory = t.TempDir()
+	config.Set(cfg)
+	s := newTransferLockServer(t, environment.ProcessRunningState)
+	manager := NewEmptyManager(nil)
+	manager.Put([]*Server{s})
+	s.Environment = &stateEnvironment{state: environment.ProcessOfflineState}
+	if !work.Stop() {
+		t.Fatal("expected nothing to be running")
+	}
+	t.Cleanup(work.Resume)
+
+	result := make(chan error, 1)
+	go func() { result <- s.startAfterCrash() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.startPending.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("expected the start to wait")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := manager.PersistStates(); err != nil {
+		t.Fatal(err)
+	}
+	states, err := manager.ReadStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := states[s.ID()]; st != environment.ProcessRunningState {
+		t.Fatalf("expected the server to be saved as running, got %q", st)
+	}
+
+	// The start is tried again, and refused by a transfer in this test.
+	s.SetTransferring(true)
+	work.Resume()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrServerIsTransferring) {
+			t.Fatalf("expected the start to be tried again, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the start to be tried again")
+	}
+	if s.startPending.Load() {
+		t.Fatal("expected no start to be pending")
 	}
 }
