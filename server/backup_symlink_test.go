@@ -280,7 +280,7 @@ func TestRestoreBackupLocalSurvivesDeletionAfterVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	source, cleanup, err := s.verifyRestoreArchive(b, nil)
+	source, cleanup, _, err := s.verifyRestoreArchive(b, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,5 +300,75 @@ func TestRestoreBackupLocalSurvivesDeletionAfterVerify(t *testing.T) {
 	}
 	if !slices.Contains(names, "world.dat") {
 		t.Errorf("expected world.dat in the backup, got %v", names)
+	}
+}
+
+// With system.skip_shared_extents on, a server's files can fit its limit only
+// because some are shared with files outside it, while a backup restores plain
+// copies. A restore that deletes the files first checks that the backup fits
+// the limit once restored, and leaves the files in place when it does not.
+func TestRestoreBackupSkipSharedExtentsChecksLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int64
+		fits  bool
+	}{{"does not fit", 100 * 1024, false}, {"fits", 1024 * 1024, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			serverDir := t.TempDir()
+			cfg := &config.Configuration{
+				AuthenticationToken: "abc",
+				System: config.SystemConfiguration{
+					RootDirectory:     filepath.Dir(serverDir),
+					BackupDirectory:   t.TempDir(),
+					DiskCheckInterval: 150,
+					SkipSharedExtents: true,
+				},
+			}
+			cfg.System.User.Uid = os.Getuid()
+			cfg.System.User.Gid = os.Getgid()
+			config.Set(cfg)
+
+			data := make([]byte, 256*1024)
+			if _, err := rand.Read(data); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(serverDir, "world.dat"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			s, err := New(restoreTestClient{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.CtxCancel)
+			s.cfg.Uuid = "ce6ee345-6729-4aed-8fed-c866c535a69d"
+			env := &terminateTestEnvironment{}
+			env.state.Store(environment.ProcessOfflineState)
+			s.Environment = env
+			s.fs, err = filesystem.New(serverDir, 0, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.fs.Close() })
+
+			b := backup.NewLocal(restoreTestClient{}, "55555555-5555-4555-8555-555555555555", s.ID(), "")
+			if _, err := b.Generate(context.Background(), s.Filesystem(), ""); err != nil {
+				t.Fatal(err)
+			}
+			s.fs.SetDiskLimit(tc.limit)
+			err = s.RestoreBackup(b, nil, true)
+			if tc.fits && err != nil {
+				t.Fatalf("restoring a backup that fits: %v", err)
+			}
+			if !tc.fits && err == nil {
+				t.Fatal("expected restoring a backup larger than the limit to be refused")
+			}
+			got, err := os.ReadFile(filepath.Join(serverDir, "world.dat"))
+			if err != nil {
+				t.Fatalf("expected world.dat to be there: %v", err)
+			}
+			if !bytes.Equal(got, data) {
+				t.Error("world.dat was changed")
+			}
+		})
 	}
 }

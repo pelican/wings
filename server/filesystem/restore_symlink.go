@@ -49,6 +49,10 @@ func (fs *Filesystem) RestoreSymlink(name, target string) error {
 		return err
 	}
 
+	// With system.skip_shared_extents on, the replaced file is measured, replaced
+	// and given back under the usage lock, so that no other change to it comes
+	// in between.
+	defer fs.holdUsage()()
 	previous, err := root.Lstat(name)
 	switch {
 	case err == nil:
@@ -59,6 +63,13 @@ func (fs *Filesystem) RestoreSymlink(name, target string) error {
 		previous = nil
 	default:
 		return errors.Wrap(err, "server/filesystem: restore symlink: failed to stat path")
+	}
+	// What replacing the file gives back, read while the file is still there.
+	var freed int64
+	var freedRuns []sharedRun
+	freedSure := true
+	if previous != nil {
+		freed, freedRuns, freedSure = fs.freedByFileRuns(root, name, previous)
 	}
 
 	// Create the link under a temporary name in the same directory, so that the
@@ -90,7 +101,8 @@ func (fs *Filesystem) RestoreSymlink(name, target string) error {
 
 	// The replaced regular file no longer counts towards the disk usage.
 	if previous != nil {
-		fs.addDisk(-freedBy(previous))
+		fs.addDisk(-freed)
+		fs.expire(freedRuns, !freedSure)
 	}
 	return nil
 }
