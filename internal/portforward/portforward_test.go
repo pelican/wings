@@ -346,6 +346,42 @@ func TestPortThatCouldNotBeClosedIsStillOpen(t *testing.T) {
 	}
 }
 
+func TestPortsThatWereNotClosedInTimeAreNext(t *testing.T) {
+	router := &fakeRouter{}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	if _, err := m.Set(t.Context(), []Port{java, valheim}); err != nil {
+		t.Fatal(err)
+	}
+	m.saved.Ports = nil
+	ctx, cancel := context.WithCancel(t.Context())
+	router.closing = func(context.Context) { cancel() }
+	router.closes = errors.New("no answer")
+	status := m.update(ctx)
+	if !slices.Equal(status.Ports, []Result{{java, StateOpen}, {valheim, StateOpen}}) {
+		t.Fatalf("got %v", status.Ports)
+	}
+	if !slices.Equal(m.saved.Opened, []Port{valheim, java}) {
+		t.Fatalf("closes %v the next time", m.saved.Opened)
+	}
+}
+
+func TestFailedRenewalIsTriedAgainSoon(t *testing.T) {
+	router := &fakeRouter{}
+	m := manager(t, func(context.Context) (Router, error) { return router, nil })
+	m.isDue()
+	if _, err := m.Set(t.Context(), []Port{java}); err != nil {
+		t.Fatal(err)
+	}
+	if wait := time.Until(m.due); wait <= checkTime {
+		t.Fatalf("the first renewal is in %s", wait)
+	}
+	router.errs = map[Port]error{java: errors.New("timeout")}
+	m.renew(t.Context())
+	if wait := time.Until(m.due); wait > checkTime {
+		t.Fatalf("the next renewal is in %s", wait)
+	}
+}
+
 func TestRouterIsLeftAloneWithoutPorts(t *testing.T) {
 	m := manager(t, func(context.Context) (Router, error) {
 		t.Error("the router was asked")

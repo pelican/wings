@@ -278,21 +278,28 @@ func (m *Manager) ask(ctx context.Context) Status {
 
 	closing, stop := context.WithTimeout(ctx, closeTime)
 	defer stop()
-	opened := []Port{}
+	var opened, waiting, failed []Port
 	for _, port := range m.saved.Opened {
 		if slices.Contains(m.saved.Ports, port) {
 			opened = append(opened, port)
 			continue
 		}
+		if closing.Err() != nil {
+			waiting = append(waiting, port)
+			status.Ports = append(status.Ports, Result{port, StateOpen})
+			continue
+		}
 		if err := router.Close(closing, port); err != nil {
 			// It is tried again the next time, and open until then.
-			opened = append(opened, port)
+			failed = append(failed, port)
 			status.Ports = append(status.Ports, Result{port, StateOpen})
 			log.WithFields(log.Fields{"port": port, "error": err}).Warn("failed to close a port on the router")
 			continue
 		}
 		log.WithField("port", port).Info("closed a port on the router")
 	}
+	// The ones that there was no time for are the first to be closed the next time.
+	opened = slices.Concat(opened, waiting, failed)
 
 	// Remembered before they are opened, or a restart in between would leave a port
 	// open that nobody closes.
@@ -331,6 +338,9 @@ func (m *Manager) ask(ctx context.Context) Status {
 		case err == nil, errors.Is(err, ErrConflict), errors.Is(err, ErrRefused):
 			// It is not ours to close. After any other error it could be open.
 			opened = slices.DeleteFunc(opened, func(p Port) bool { return p == port })
+		case slices.Contains(before, port):
+			// It may run out before the usual renewal.
+			m.renewIn(checkTime)
 		}
 		results[i].State = stateOf(err)
 		if err != nil {
